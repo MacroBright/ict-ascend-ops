@@ -52,13 +52,27 @@ def parse_metrics(metrics_dir):
             continue
         # 多行时取"最接近中位数"的一行：避开首次 launch 的冷启动拉高
         durs = sorted(_f(r, "Task Duration(us)") for r in rows)
-        med = durs[len(durs) // 2] if durs else 0.0
-        best = min(rows, key=lambda r: abs(_f(r, "Task Duration(us)") - med))
+        def _med(a):
+            return sorted(a)[len(a) // 2] if a else 0.0
+
+        # 同一 kernel 的多次 launch 常呈双峰（冷段 ~6.5us / 热段 ~2.5us）。
+        # 取全量中位数会把两段混在一起，掩盖真实差异 -> 同时给 cold10 / warm10 / steady。
+        cold10 = _med(durs[:10])
+        warm10 = _med(durs[-10:])
+        steady = warm10 if len(durs) >= 10 else _med(durs)
+        # 代表行用于取 pipe 占比：取最接近 steady 的那一行
+        best = min(rows, key=lambda r: abs(_f(r, "Task Duration(us)") - steady))
         rec = {
             "case": os.path.basename(sub),
             "op": best.get("Op Name") or best.get("OP Type"),
             "launches": len(rows),
-            "duration_us": round(_f(best, "Task Duration(us)"), 3),
+            # steady = 稳态口径（后续判型与回归判定统一用它）
+            "duration_us": round(steady, 3),
+            "cold10_us": round(cold10, 3),
+            "warm10_us": round(warm10, 3),
+            "all_median_us": round(_med(durs), 3),
+            "min_us": round(min(durs), 3) if durs else 0.0,
+            "bimodal": round(cold10 / warm10, 2) if warm10 else 0.0,
             "block_num": best.get("Block Num"),
             "aiv_time_us": round(_f(best, "aiv_time(us)"), 3),
             "icache_miss": round(_f(best, "aiv_icache_miss_rate"), 4),

@@ -328,9 +328,11 @@ cmd_metrics() {
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 for c in d.get("cases", []):
-    print("  %-8s %6.2fus  vec=%.2f scalar=%.2f mte2=%.2f mte3=%.2f icache=%.3f"
-          % (c["case"], c["duration_us"], c["vec"]["ratio"], c["scalar"]["ratio"],
-             c["mte2"]["ratio"], c["mte3"]["ratio"], c["icache_miss"]))
+    flag = "  <-- 双峰(冷/热=%.1fx)" % c["bimodal"] if c.get("bimodal", 1.0) >= 1.3 else ""
+    print("  %-8s steady=%6.2fus (cold10=%6.2f warm10=%6.2f)  vec=%.2f scalar=%.2f mte2=%.2f mte3=%.2f icache=%.3f%s"
+          % (c["case"], c["duration_us"], c["cold10_us"], c["warm10_us"],
+             c["vec"]["ratio"], c["scalar"]["ratio"],
+             c["mte2"]["ratio"], c["mte3"]["ratio"], c["icache_miss"], flag))
 if d.get("cases"):
     print("  dominant=%s ratio_sum=%.2f" % (d["dominant_pipe"], d["ratio_sum"]))
     print("  判型: %s" % d["verdict"])
