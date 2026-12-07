@@ -263,7 +263,7 @@ inline uint64_t ComputeWeightCacheBytes(uint64_t dimC, uint32_t elemBytes)
 inline uint64_t ChooseUsedCores(uint64_t coreNum, uint64_t taskCount, uint64_t totalBytes)
 {
     // R3 分层粒度：<=16KB 用 2KB（避免小档 1 核串行），>16KB 用 4KB（避免 64KB 档 32 核过切分）
-    const uint64_t granularity = (totalBytes <= 16384ULL) ? MIN_BYTES_PER_CORE_TINY : MIN_BYTES_PER_CORE;
+    const uint64_t granularity = (totalBytes <= 4096ULL) ? 256ULL : ((totalBytes <= 16384ULL) ? MIN_BYTES_PER_CORE_TINY : MIN_BYTES_PER_CORE);
     uint64_t byteCap = totalBytes / granularity;
     if (byteCap == 0ULL) {
         byteCap = 1ULL;

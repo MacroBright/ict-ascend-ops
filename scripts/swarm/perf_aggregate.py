@@ -59,14 +59,17 @@ def parse_metrics(metrics_dir):
         # 取全量中位数会把两段混在一起，掩盖真实差异 -> 同时给 cold10 / warm10 / steady。
         cold10 = _med(durs[:10])
         warm10 = _med(durs[-10:])
-        steady = warm10 if len(durs) >= 10 else _med(durs)
+        # 2026-12-07 官网回采校准：官方 5 个展示用例耗时 ≈ 本地 cold10（误差 <10%），
+        # 而本地 warm10 的 2.5us 平台在官网上从未出现（R7 提交实测）。
+        # 故 primary 口径改用 cold10；warm10 仅作本地诊断。
+        steady = cold10 if len(durs) >= 10 else _med(durs)
         # 代表行用于取 pipe 占比：取最接近 steady 的那一行
         best = min(rows, key=lambda r: abs(_f(r, "Task Duration(us)") - steady))
         rec = {
             "case": os.path.basename(sub),
             "op": best.get("Op Name") or best.get("OP Type"),
             "launches": len(rows),
-            # steady = 稳态口径（后续判型与回归判定统一用它）
+            # duration_us = 与官网可比的判定口径（cold10）
             "duration_us": round(steady, 3),
             "cold10_us": round(cold10, 3),
             "warm10_us": round(warm10, 3),
