@@ -23,6 +23,44 @@
 
 ## 三、 当前瓶颈诊断与待尝试方向（Backlog）
 
-- **基线采样待办**：
-  - [ ] 采集小 / 中 / 大 Shape 的 `msprof op` 基线（记录 `Task Duration`、主导流水线、`imbalance`）。
-  - [ ] 补录当前 AC 版本的官网评测基准分到 [SCOREBOARD.md](../SCOREBOARD.md)。
+**实测（P1 摸底，5 例 `msprof --aic-metrics=PipeUtilization`）**
+
+| 项 | 值 |
+| :--- | :--- |
+| 5 例耗时 | 10.60 / 10.82 / 10.70 / 10.86 / 11.06 us（中位数 **10.82**） |
+| Block Num | **1**（平台有 40 个 AIV） |
+| vec / scalar / mte2 / mte3 | 0.10 / 0.48 / 0.17 / 0.07 |
+| ratio 之和 | 0.81 |
+| icache_miss | **0.06**（阈值 0.05） |
+
+**指令级仿真（`./scripts/opdev sim MultilabelMarginLoss 0`，0 卡时）**
+
+| pipe | 仿真时间(us) | 占比 | cycles |
+| :--- | ---: | ---: | ---: |
+| SCALAR | 24.31 | 73.8% | 45,381 |
+| VECTOR | 6.16 | 18.7% | 10,810 |
+| MTE2 | 1.71 | 5.2% | 3,086 |
+| MTE3 | 0.64 | 1.9% | 1,155 |
+
+| Top 指令 | pipe | 调用次数 | cycles | 占比 |
+| :--- | :--- | ---: | ---: | ---: |
+| `ST_XD_XN_IMM` | SCALAR | 222 | 14,694 | 24.7% |
+| `STI_XN_IMM` | SCALAR | 89 | 13,526 | 22.8% |
+| `STP_XI_XJ_XN` | SCALAR | 27 | 6,390 | 10.7% |
+| `BAR` | VECTOR | 115 | 5,952 | 10.1% |
+| `MOV_SRC_TO_DST_ALIGN` | MTE3 | 13 | 3,599 | 6.1% |
+
+**判型：SCALAR（标量主导）**
+
+SCALAR 占 **73.8%**，其中标量写 222+89 次合计 47.5%；向量计算仅 18.7%。数据只有 4×6，说明时间花在**逐样本/逐标签的标量循环**上，而不是向量比较与归约。
+
+**待尝试（按顺序，单变量）**
+
+- [ ] **H1 批量向量化**：把逐样本 `for` 循环（每样本算 margin 再 `max(0, …)`）改成一次向量化处理整块；目标标量写次数 222 → <60
+- [ ] **H2 索引预取**：标签索引的地址计算前置到 tiling，kernel 内只做直线 `Gather`
+- [ ] **H3 减少函数调用**：`STP_XI_XJ_XN` 27 次说明有多层函数调用未内联，逐个 `inline` 化
+- [ ] 每步先用 `./scripts/opdev sim MultilabelMarginLoss 0` 验证目标指令 cycles 下降，再上真机。
+
+> 公共背景：本机 `samples/build` 的 5 个 case 形状**完全相同**且极小（见上表 Input Shapes），
+> 与官网 5 个展示用例不是同一批 shape。因此这里的判型用于「结构归因」，
+> 绝对耗时不能直接与官网分对标；跨题可比的是 **pipe 占比与 Top 指令结构**。
