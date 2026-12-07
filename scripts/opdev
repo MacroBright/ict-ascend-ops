@@ -1,0 +1,945 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# opdev - 华为 ACT 算子开发工作台统一控制脚本
+# 配置单一真相源：仓库根目录 .opdev.conf（支持环境变量覆盖）
+# ==============================================================================
+
+readonly LOCAL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly CONF_FILE="${LOCAL_ROOT}/.opdev.conf"
+
+if [[ -f "${CONF_FILE}" ]]; then
+    # shellcheck source=/dev/null
+    source "${CONF_FILE}"
+fi
+
+REMOTE_HOST="${REMOTE_HOST:-cannlab}"
+REMOTE_DIR="${REMOTE_DIR:-/home/HwHiAiUser/huawei_ACT_ascend}"
+REMOTE_ENV="${REMOTE_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
+REMOTE_PATH_PREFIX="${REMOTE_PATH_PREFIX:-/usr/local/bin}"
+SOC_VERSION="${SOC_VERSION:-ascend910b}"
+COMPILE_JOBS="${COMPILE_JOBS:-8}"
+ASCEND_REPOS_ROOT="${ASCEND_REPOS_ROOT:-/home/bright/win_office/Ascend workspace/ascend算子库}"
+GTEST_SOURCE_DIR="${GTEST_SOURCE_DIR:-}"
+NLOHMANN_JSON_INCLUDE_DIR="${NLOHMANN_JSON_INCLUDE_DIR:-}"
+
+show_help() {
+    cat << 'EOF'
+opdev - 华为 ACT 算子开发工作台 (CANNLab 910B 主力 + 310B 备选)
+
+用法:
+  ./scripts/opdev <command> [options]
+
+可用命令:
+  probe <OpName>           Stage 0 预检：检查算子定义(SoC配置)、case.json 规格并检索官方参考实现
+  sync <OpName>            增量同步算子代码至远端目标机
+  build <OpName>           同步并在远端编译算子包 (.run)
+  test <OpName>            同步、编译并运行真机样例测试 (-e)
+  ut <OpName>              同步并在远端执行单元测试 (-u，需配置 GTEST/JSON 依赖)
+  sanitize <OpName> [idx]  [910B] 运行 mssanitizer 内存与同步安全检查 (memcheck)
+  profile <OpName> [idx]   [910B] 单例 pipe 分量采集（msprof --aic-metrics，默认 PipeUtilization）
+  metrics <OpName> [idxs] [label] 批量采集多 case 的 pipe 构成并输出 metrics.json（含判型）
+  sim <OpName> [idx] [label]      910B3 指令级仿真（msprof op simulator，0 卡时，约 10~30min）
+  record <OpName> [idx] [label] [910B] 采集可复现性能实验记录 -> perf_records/ & TUNING_LOG.md
+  suite-record <OpName> <label> [idxs] [910B] 批量采集多 Case 代理矩阵与 Geomean 汇总
+  compare <OpName> [runA] [runB] 对比历史性能记录 (默认 Baseline vs 最新; 支持 --all)
+  digest <OpName> [run_id] 生成 ~1.5KB TelemetryDigest (自动附带 Top-5 调优经验与黑名单)
+  revert <OpName> [run/label] [reason] 标记 REVERTED 并从最新好快照还原 7 核心文件
+  exp-query <OpName>       按算子族与最新硬件瓶颈指纹召回 Top-5 调优经验卡
+  exp-distill <OpName>     扫描 perf_records/ 提取待蒸馏的正/负反馈候选经验
+  exp-feedback <ID> <Op> <ACCEPTED|REVERTED> [delta%] [metric] 在线更新经验卡命中率与分级
+  exp-render               从 docs/experience/playbook.jsonl 重新渲染 PLAYBOOK.md
+  pull <OpName>            将远端修改的 op_host / op_kernel 源码拷回本地
+  export <OpName>          校验并导出 CANNJudge 7 核心提交文件至 <OpName>/submit_bundle/
+  clean <OpName>           清理远端构建缓存
+  log <OpName>             查看远端最近的构建日志
+  inspect <OpName>         解析并展示本地 samples/case.json 的数据规格
+  search <Keyword>         在官方开源算子库 (ops-math / ops-nn) 中检索成熟实现
+  help                     显示本帮助信息
+
+环境切换:
+  默认读取 .opdev.conf (TARGET=cannlab, ascend910b)。
+  切换回香橙派 310B: TARGET=opi310b ./scripts/opdev test ConcatD
+
+采集门禁:
+  DEVICE_GATE=1|0           默认 1：record/profile/sanitize 前探测 910B3 是否被第三方占用
+  DEVICE_GATE_WAIT=300      忙时最多等待秒数，超时则取消本次采集（退出码 3）
+EOF
+}
+
+remote_shell() {
+    local op_name="$1"
+    local inner_cmd="$2"
+    ssh "${REMOTE_HOST}" "export PATH=${REMOTE_PATH_PREFIX}:\$PATH && export TORCH_DEVICE_BACKEND_AUTOLOAD=0 && source ${REMOTE_ENV} && cd ${REMOTE_DIR}/${op_name}/code && ${inner_cmd}"
+}
+
+# 采集前设备占用探针：第三方进程/高 AICore 时取消本次上板，避免与队友数据互染。
+# 关闭：DEVICE_GATE=0；等待上限：DEVICE_GATE_WAIT（默认 300s）。
+device_gate() {
+    [[ "${DEVICE_GATE:-1}" == "0" ]] && return 0
+    [[ "${TARGET:-cannlab}" == "cannlab" ]] || return 0
+    local gate="${LOCAL_ROOT}/scripts/swarm/device_gate.sh"
+    [[ -x "${gate}" ]] || return 0
+    local wait_s="${DEVICE_GATE_WAIT:-300}" out
+    echo "[opdev:gate] 采集前探测 910B3 占用（等待上限 ${wait_s}s）..."
+    if ! out=$("${gate}" --wait "${wait_s}" --device "${DEVICE_ID:-0}" --json 2>/tmp/opdev_gate.err); then
+        sed 's/^/    /' /tmp/opdev_gate.err >&2 2>/dev/null || true
+        echo "[opdev:gate] 设备被第三方占用，已取消本次采集（避免污染数据）。" >&2
+        echo "             请与占用方错峰，或确认可独占后用 DEVICE_GATE=0 强制采集。" >&2
+        return 3
+    fi
+    echo "[opdev:gate] IDLE $(printf '%s' "${out}" | python3 -c 'import json,sys;d=json.load(sys.stdin);print("aicore=%s%% hbm_used=%sMB"%(d.get("aicore_pct"),d.get("hbm_mb")))' 2>/dev/null || true)"
+}
+
+# 同步 TF 兼容层到远端：让 samples/reference.py 能在无 TF 环境 import 成功，
+# 进而回落到其 numpy golden 分支（仅用于造输入，不参与精度验收）。PYSTUB=0 关闭。
+_ensure_remote_pystub() {
+    [[ "${PYSTUB:-1}" == "0" ]] && return 0
+    local stub_local="${LOCAL_ROOT}/scripts/swarm/pystub"
+    [[ -d "${stub_local}" ]] || return 0
+    ssh "${REMOTE_HOST}" "mkdir -p /tmp/opdev_pystub" 2>/dev/null || return 0
+    rsync -az "${stub_local}/" "${REMOTE_HOST}:/tmp/opdev_pystub/" 2>/dev/null || true
+}
+
+cmd_sync() {
+    local op_name="${1:-ConcatD}"
+    if [[ ! -d "${LOCAL_ROOT}/${op_name}" ]]; then
+        echo "[ERROR] 本地算子目录不存在: ${LOCAL_ROOT}/${op_name}"
+        exit 1
+    fi
+    echo "[opdev:sync] 同步 ${op_name} -> ${REMOTE_HOST}:${REMOTE_DIR}/${op_name}..."
+    ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/${op_name}"
+    rsync -avz --delete \
+        --exclude "build/" \
+        --exclude "build_out/" \
+        --exclude "prof_out/" \
+        --exclude "perf_records/" \
+        --exclude "submit_bundle/" \
+        --exclude ".git/" \
+        --exclude "*.o" \
+        --exclude "*.run" \
+        "${LOCAL_ROOT}/${op_name}/" "${REMOTE_HOST}:${REMOTE_DIR}/${op_name}/"
+    echo "[opdev:sync] 同步完成。"
+}
+
+cmd_build() {
+    local op_name="${1:-ConcatD}"
+    cmd_sync "${op_name}"
+    echo "[opdev:build] 触发 ${SOC_VERSION} 编译 (-j${COMPILE_JOBS})..."
+    remote_shell "${op_name}" "if grep -q -- '--soc' build.sh; then bash build.sh -c ${SOC_VERSION} -j${COMPILE_JOBS}; else COMPUTE_UNIT=${SOC_VERSION} bash build.sh -j${COMPILE_JOBS}; fi"
+}
+
+cmd_test() {
+    local op_name="${1:-ConcatD}"
+    cmd_sync "${op_name}"
+    echo "[opdev:test] 触发 ${SOC_VERSION} 编译与真机测试 (-j${COMPILE_JOBS} -e)..."
+    remote_shell "${op_name}" "if grep -q -- '--soc' build.sh; then bash build.sh -c ${SOC_VERSION} -j${COMPILE_JOBS} -e; else COMPUTE_UNIT=${SOC_VERSION} bash build.sh -j${COMPILE_JOBS} -e; fi"
+}
+
+cmd_ut() {
+    local op_name="${1:-ConcatD}"
+    cmd_sync "${op_name}"
+    echo "[opdev:ut] 触发远端 UT 测试 (-j${COMPILE_JOBS} -u)..."
+    local env_prefix=""
+    if [[ -n "${GTEST_SOURCE_DIR}" ]]; then
+        env_prefix+="GTEST_SOURCE_DIR='${GTEST_SOURCE_DIR}' "
+    fi
+    if [[ -n "${NLOHMANN_JSON_INCLUDE_DIR}" ]]; then
+        env_prefix+="NLOHMANN_JSON_INCLUDE_DIR='${NLOHMANN_JSON_INCLUDE_DIR}' "
+    fi
+    remote_shell "${op_name}" "${env_prefix}bash build.sh -j${COMPILE_JOBS} -u"
+}
+
+cmd_clean() {
+    local op_name="${1:-ConcatD}"
+    echo "[opdev:clean] 清理远端 ${op_name} 构建缓存..."
+    ssh "${REMOTE_HOST}" "cd ${REMOTE_DIR}/${op_name}/code 2>/dev/null && bash build.sh --make_clean || true"
+    echo "[opdev:clean] 清理完成。"
+}
+
+cmd_log() {
+    local op_name="${1:-ConcatD}"
+    echo "[opdev:log] 查看远端 ${op_name} 最新构建日志..."
+    ssh "${REMOTE_HOST}" "tail -n 50 ${REMOTE_DIR}/${op_name}/code/build_out/build.log 2>/dev/null || echo '未找到 build.log'"
+}
+
+cmd_inspect() {
+    local op_name="${1:-ConcatD}"
+    local case_file="${LOCAL_ROOT}/${op_name}/code/samples/case.json"
+    if [[ ! -f "${case_file}" ]]; then
+        echo "[ERROR] 未找到用例文件: ${case_file}"
+        exit 1
+    fi
+    python3 - "${op_name}" "${case_file}" << 'PY'
+import json
+import sys
+
+op_name, case_file = sys.argv[1], sys.argv[2]
+with open(case_file) as f:
+    c = json.load(f)
+print("====================================================")
+print(f"算子名称: {op_name}")
+print(f"属性 Attributes: {c.get('attributes', {})}")
+print("----------------------------------------------------")
+for idx, inp in enumerate(c.get("inputs", [])):
+    tensors = inp.get("tensors", [])
+    print(f"输入通道 [{idx}] ({inp.get('name')} / {inp.get('kind', 'required')}): {len(tensors)} 个张量")
+    for t_idx, t in enumerate(tensors):
+        print(f"  张量 {t_idx}: shape={t.get('shape')}, dtype={t.get('dtype')}, bytes={t.get('bytes')}B, elements={t.get('elements')}")
+print("----------------------------------------------------")
+for idx, out in enumerate(c.get("outputs", [])):
+    for t in out.get("tensors", []):
+        print(f"输出通道 [{idx}] ({out.get('name')}): shape={t.get('shape')}, dtype={t.get('dtype')}, tol={t.get('tol')}")
+print("====================================================")
+PY
+}
+
+cmd_search() {
+    local keyword="${1:-concat}"
+    echo "[opdev:search] 在官方算子库中检索关键字: ${keyword}..."
+    if [[ ! -d "${ASCEND_REPOS_ROOT}" ]]; then
+        echo "[WARN] 官方算子库路径不存在: ${ASCEND_REPOS_ROOT}"
+        return 0
+    fi
+    { find "${ASCEND_REPOS_ROOT}" -iname "*${keyword}*" || true; } | head -n 30
+}
+
+cmd_probe() {
+    local op_name="${1:-ConcatD}"
+    local op_code="${LOCAL_ROOT}/${op_name}/code"
+    echo "[opdev:probe] Stage 0 预检: ${op_name} (目标 SoC: ${SOC_VERSION})"
+    if [[ ! -d "${op_code}" ]]; then
+        echo "[ERROR] 未找到算子工程: ${op_code}"
+        exit 1
+    fi
+
+    echo "--- 1. SoC 配置检查 (op_host/*_def.cpp) ---"
+    if grep -rn "AddConfig" "${op_code}/op_host/" 2>/dev/null; then
+        if ! grep -rq "${SOC_VERSION}" "${op_code}/op_host/" 2>/dev/null; then
+            echo "[WARN] op_host 未注册 ${SOC_VERSION}，请检查 AddConfig！"
+        fi
+    else
+        echo "[WARN] 未在 op_host/ 中找到 AddConfig"
+    fi
+
+    echo "--- 2. 首测点规格 (samples/case.json) ---"
+    if [[ -f "${op_code}/samples/case.json" ]]; then
+        cmd_inspect "${op_name}"
+    else
+        echo "[WARN] 缺少 samples/case.json"
+    fi
+
+    echo "--- 3. 官方参考实现检索 ---"
+    local snake_kw
+    snake_kw=$(python3 -c "import re,sys; s=sys.argv[1]; print(re.sub(r'(?<!^)(?=[A-Z])','_',s).lower())" "${op_name}")
+    cmd_search "${snake_kw}"
+}
+
+cmd_sanitize() {
+    local op_name="${1:-ConcatD}"
+    local case_idx="${2:-0}"
+    local snake_kw
+    snake_kw=$(python3 -c "import re,sys; s=sys.argv[1]; print(re.sub(r'(?<!^)(?=[A-Z])','_',s).lower())" "${op_name}")
+    local pkg_name="${snake_kw}_custom"
+    cmd_build "${op_name}"
+    device_gate || exit 3
+    echo "[opdev:sanitize] 在 ${SOC_VERSION} 运行 mssanitizer (memcheck, case=${case_idx})..."
+    remote_shell "${op_name}" "
+        export ASCEND_CUSTOM_OPP_PATH=\$PWD/build/packages/vendors/${pkg_name}\${ASCEND_CUSTOM_OPP_PATH:+:\$ASCEND_CUSTOM_OPP_PATH}
+        export LD_LIBRARY_PATH=\$PWD/build/packages/vendors/${pkg_name}/op_api/lib:\$ASCEND_HOME_PATH/lib64:\${LD_LIBRARY_PATH:-}
+        cmake -S examples -B examples/build && cmake --build examples/build --parallel ${COMPILE_JOBS}
+        python3 samples/sample.py generate --directory samples/build
+        mssanitizer --tool=memcheck -- ./examples/build/sample ./samples/build \${DEVICE_ID:-0} ${case_idx}
+    "
+}
+
+cmd_profile() {
+    local op_name="${1:-ConcatD}"
+    local case_idx="${2:-0}"
+    local metrics="${AIC_METRICS:-PipeUtilization}"
+    local snake_kw
+    snake_kw=$(python3 -c "import re,sys; s=sys.argv[1]; print(re.sub(r'(?<!^)(?=[A-Z])','_',s).lower())" "${op_name}")
+    local pkg_name="${snake_kw}_custom"
+    cmd_build "${op_name}"
+    device_gate || exit 3
+    _ensure_remote_pystub
+    echo "[opdev:profile] msprof --aic-metrics=${metrics} 单例采集 (case=${case_idx})..."
+    # 注：不再尝试 msprof op —— 该路径在 CANNLab 容器内恒定失败（见 docs/PROFILING_TOOLCHAIN_PROBE.md）
+    remote_shell "${op_name}" "
+        export ASCEND_CUSTOM_OPP_PATH=\$PWD/build/packages/vendors/${pkg_name}\${ASCEND_CUSTOM_OPP_PATH:+:\$ASCEND_CUSTOM_OPP_PATH}
+        export LD_LIBRARY_PATH=\$PWD/build/packages/vendors/${pkg_name}/op_api/lib:\$ASCEND_HOME_PATH/lib64:\${LD_LIBRARY_PATH:-}
+        cmake -S examples -B examples/build >/dev/null && cmake --build examples/build --parallel ${COMPILE_JOBS} >/dev/null
+        export PYTHONPATH=/tmp/opdev_pystub:${PYTHONPATH:-}
+        python3 samples/sample.py generate --directory samples/build >/dev/null
+        PROF_DIR=/tmp/opdev_prof_${op_name}
+        rm -rf \"\${PROF_DIR}\" && mkdir -m 700 \"\${PROF_DIR}\"
+        if ! msprof --output=\"\${PROF_DIR}\" --aic-metrics=${metrics} --application=\"./examples/build/sample ./samples/build \${DEVICE_ID:-0} ${case_idx}\" >/tmp/opdev_prof_${op_name}.log 2>&1; then
+            tail -n 30 /tmp/opdev_prof_${op_name}.log
+            exit 1
+        fi
+        rm -rf ./prof_out && cp -r \"\${PROF_DIR}\" ./prof_out
+        find ./prof_out -name 'op_summary_*.csv' | head -1
+    "
+}
+
+# 拉取远端采集目录到本地（tar 打包，避免逐文件 scp）
+_pull_remote_dir() {
+    local remote_dir="$1" local_dir="$2"
+    local tarball="/tmp/opdev_pull_$$.tgz"
+    mkdir -p "${local_dir}"
+    ssh "${REMOTE_HOST}" "cd '${remote_dir}' && tar czf '${tarball}' . 2>/dev/null" || return 1
+    scp -q "${REMOTE_HOST}:${tarball}" "${tarball}" || return 1
+    tar xzf "${tarball}" -C "${local_dir}" && rm -f "${tarball}"
+}
+
+cmd_metrics() {
+    local op_name="${1:-ConcatD}"
+    local idxs="${2:-0 1 2 3 4}"
+    local label="${3:-metrics}"
+    local metrics="${AIC_METRICS:-PipeUtilization}"
+    local snake_kw pkg_name
+    snake_kw=$(python3 -c "import re,sys; s=sys.argv[1]; print(re.sub(r'(?<!^)(?=[A-Z])','_',s).lower())" "${op_name}")
+    pkg_name="${snake_kw}_custom"
+    cmd_build "${op_name}"
+    device_gate || exit 3
+    _ensure_remote_pystub
+    local ts run_dir
+    ts=$(date +%Y%m%d_%H%M%S)
+    run_dir="${LOCAL_ROOT}/${op_name}/perf_records/${ts}_${label}"
+    mkdir -p "${run_dir}/raw"
+    echo "[opdev:metrics] ${op_name} cases=[${idxs}] metric=${metrics} -> $(basename "${run_dir}")"
+    remote_shell "${op_name}" "
+        export ASCEND_CUSTOM_OPP_PATH=\$PWD/build/packages/vendors/${pkg_name}\${ASCEND_CUSTOM_OPP_PATH:+:\$ASCEND_CUSTOM_OPP_PATH}
+        export LD_LIBRARY_PATH=\$PWD/build/packages/vendors/${pkg_name}/op_api/lib:\$ASCEND_HOME_PATH/lib64:\${LD_LIBRARY_PATH:-}
+        cmake -S examples -B examples/build >/dev/null && cmake --build examples/build --parallel ${COMPILE_JOBS} >/dev/null
+        export PYTHONPATH=/tmp/opdev_pystub:${PYTHONPATH:-}
+        python3 samples/sample.py generate --directory samples/build >/dev/null
+        R=/tmp/opdev_metrics_${op_name}
+        rm -rf \"\$R\" && mkdir -m 700 -p \"\$R\"
+        for i in ${idxs}; do
+            mkdir -p \"\$R/case\$i\"
+            msprof --output=\"\$R/case\$i\" --aic-metrics=${metrics} --application=\"./examples/build/sample ./samples/build \${DEVICE_ID:-0} \$i\" >\"\$R/case\$i/run.log\" 2>&1 || echo \"[opdev:metrics] case \$i 采集失败\"
+        done
+    "
+    _pull_remote_dir "/tmp/opdev_metrics_${op_name}" "${run_dir}/raw" || { echo "[ERROR] 拉取采集目录失败"; exit 1; }
+    python3 "${LOCAL_ROOT}/scripts/swarm/perf_aggregate.py" metrics "${run_dir}/raw" "${run_dir}/metrics.json" >/dev/null
+    python3 - "${run_dir}/metrics.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+for c in d.get("cases", []):
+    print("  %-8s %6.2fus  vec=%.2f scalar=%.2f mte2=%.2f mte3=%.2f icache=%.3f"
+          % (c["case"], c["duration_us"], c["vec"]["ratio"], c["scalar"]["ratio"],
+             c["mte2"]["ratio"], c["mte3"]["ratio"], c["icache_miss"]))
+if d.get("cases"):
+    print("  dominant=%s ratio_sum=%.2f" % (d["dominant_pipe"], d["ratio_sum"]))
+    print("  判型: %s" % d["verdict"])
+PYEOF
+}
+
+cmd_sim() {
+    local op_name="${1:-ConcatD}"
+    local case_idx="${2:-0}"
+    local label="${3:-sim}"
+    local sim_soc="${SIM_SOC:-Ascend910B3}"
+    local sim_timeout="${SIM_TIMEOUT:-2400}"
+    local snake_kw pkg_name
+    snake_kw=$(python3 -c "import re,sys; s=sys.argv[1]; print(re.sub(r'(?<!^)(?=[A-Z])','_',s).lower())" "${op_name}")
+    pkg_name="${snake_kw}_custom"
+    cmd_build "${op_name}"
+    _ensure_remote_pystub
+    local ts run_dir
+    ts=$(date +%Y%m%d_%H%M%S)
+    run_dir="${LOCAL_ROOT}/${op_name}/perf_records/${ts}_${label}"
+    mkdir -p "${run_dir}"
+    echo "[opdev:sim] ${op_name} case=${case_idx} soc=${sim_soc} 仿真中（0 卡时，约 10~30min）..."
+    remote_shell "${op_name}" "
+        export ASCEND_CUSTOM_OPP_PATH=\$PWD/build/packages/vendors/${pkg_name}\${ASCEND_CUSTOM_OPP_PATH:+:\$ASCEND_CUSTOM_OPP_PATH}
+        export LD_LIBRARY_PATH=\$PWD/build/packages/vendors/${pkg_name}/op_api/lib:\$ASCEND_HOME_PATH/lib64:\${LD_LIBRARY_PATH:-}
+        cmake -S examples -B examples/build >/dev/null && cmake --build examples/build --parallel ${COMPILE_JOBS} >/dev/null
+        export PYTHONPATH=/tmp/opdev_pystub:${PYTHONPATH:-}
+        python3 samples/sample.py generate --directory samples/build >/dev/null
+        RUNNER=/tmp/opdev_sim_run_${op_name}.sh
+        printf '%s\n' '#!/bin/bash' 'exec \$PWD/examples/build/sample \$PWD/samples/build \${DEVICE_ID:-0} ${case_idx} > /dev/null 2>&1' > \$RUNNER
+        chmod +x \$RUNNER
+        R=/tmp/opdev_sim_${op_name}
+        rm -rf \"\$R\" && mkdir -m 700 -p \"\$R\"
+        timeout ${sim_timeout} msprof op simulator --soc-version=${sim_soc} --application=\$RUNNER --aic-metrics=PipeUtilization --output=\"\$R\" >/tmp/opdev_sim_${op_name}.log 2>&1 || echo '[opdev:sim] 仿真超时或失败（日志仍会保留）'
+        S=\$(find \"\$R\" -maxdepth 6 -type d -name 'simulator' | head -1)
+        rm -f /tmp/opdev_sim_${op_name}.tgz
+        if [ -n \"\$S\" ]; then
+            K=\$(find \"\$S\" -maxdepth 1 -type d -name 'core0.veccore0' | head -1)
+            [ -z \"\$K\" ] && K=\$(find \"\$S\" -maxdepth 1 -type d -name 'core*.veccore0' | head -1)
+            [ -n \"\$K\" ] && tar czf /tmp/opdev_sim_${op_name}.tgz -C \"\$S\" \"\$(basename \"\$K\")\"
+        fi
+        grep -A45 'Core operator results' /tmp/opdev_sim_${op_name}.log > /tmp/opdev_sim_${op_name}_table.txt 2>/dev/null || true
+    "
+    scp -q "${REMOTE_HOST}:/tmp/opdev_sim_${op_name}.tgz" "${run_dir}/sim.tgz" 2>/dev/null && tar xzf "${run_dir}/sim.tgz" -C "${run_dir}" && rm -f "${run_dir}/sim.tgz"
+    scp -q "${REMOTE_HOST}:/tmp/opdev_sim_${op_name}_table.txt" "${run_dir}/sim_table.txt" 2>/dev/null || true
+    scp -q "${REMOTE_HOST}:/tmp/opdev_sim_${op_name}.log" "${run_dir}/sim.log" 2>/dev/null || true
+    if ! python3 "${LOCAL_ROOT}/scripts/swarm/perf_aggregate.py" sim "${run_dir}" "${run_dir}/sim.json" >/dev/null 2>&1; then
+        echo "[opdev:sim] 未产出指令级数据，请查看 ${run_dir}/sim.log"
+        return 1
+    fi
+    python3 - "${run_dir}/sim.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print("  core=%s cores_seen=%s total=%.1fus" % (d["core"], d["cores_seen"], d["total_time_us"]))
+for p in d["pipes"][:5]:
+    print("  %-9s %7.2fus  share=%.3f  cycles=%d" % (p["pipe"], p["time_us"], p["share"], p["cycles"]))
+print("  top instr:")
+for i in d["top_instr"][:5]:
+    print("    %-18s %-9s calls=%-5d cycles=%-8d share=%.3f" % (i["instr"], i["pipe"], i["call_count"], i["cycles"], i["share"]))
+PYEOF
+}
+
+cmd_pull() {
+    local op_name="${1:-ConcatD}"
+    local op_code="${LOCAL_ROOT}/${op_name}/code"
+    if [[ ! -d "${op_code}" ]]; then
+        echo "[ERROR] 本地算子工程不存在: ${op_code}"
+        exit 1
+    fi
+    echo "[opdev:pull] 从 ${REMOTE_HOST}:${REMOTE_DIR}/${op_name}/code 拷回 op_host/ 与 op_kernel/ (*.cpp, *.h)..."
+    rsync -avz --include='*.cpp' --include='*.h' --exclude='*' \
+        "${REMOTE_HOST}:${REMOTE_DIR}/${op_name}/code/op_host/" "${op_code}/op_host/"
+    rsync -avz --include='*.cpp' --include='*.h' --exclude='*' \
+        "${REMOTE_HOST}:${REMOTE_DIR}/${op_name}/code/op_kernel/" "${op_code}/op_kernel/"
+    echo "[opdev:pull] 拷回完成。"
+}
+
+cmd_export() {
+    local op_name="${1:-ConcatD}"
+    local op_code="${LOCAL_ROOT}/${op_name}/code"
+    local bundle_dir="${LOCAL_ROOT}/${op_name}/submit_bundle"
+    if [[ ! -d "${op_code}" ]]; then
+        echo "[ERROR] 本地算子工程不存在: ${op_code}"
+        exit 1
+    fi
+
+    local snake
+    snake=$(python3 -c "import re,sys; s=sys.argv[1]; print(re.sub(r'(?<!^)(?=[A-Z])','_',s).lower())" "${op_name}")
+
+    local files=(
+        "op_host/${snake}_def.cpp"
+        "op_host/${snake}_infershape.cpp"
+        "op_host/${snake}_tiling.cpp"
+        "op_kernel/${snake}_tiling_data.h"
+        "op_kernel/${snake}_tiling_key.h"
+        "op_kernel/${snake}.cpp"
+        "op_kernel/${snake}.h"
+    )
+
+    rm -rf "${bundle_dir}"
+    mkdir -p "${bundle_dir}"
+
+    echo "[opdev:export] 校验并导出 CANNJudge 7 核心提交文件 -> ${bundle_dir}"
+    for rel in "${files[@]}"; do
+        local src="${op_code}/${rel}"
+        if [[ ! -s "${src}" ]]; then
+            echo "[ERROR] 缺少或为空的提交文件: ${src}"
+            exit 1
+        fi
+        cp "${src}" "${bundle_dir}/"
+        local lines sha
+        lines=$(wc -l < "${src}")
+        sha=$(sha256sum "${src}" | awk '{print substr($1,1,12)}')
+        printf "  [OK] %-36s  %4d lines  sha256:%s\n" "${rel}" "${lines}" "${sha}"
+    done
+    echo "[opdev:export] 导出完成！请打开 ${bundle_dir} 粘贴至 cannjudge.cn 提交，并将返回状态/得分发回对话。"
+}
+
+_save_7file_snapshot() {
+    local op_code="$1"
+    local snake="$2"
+    local snap_dir="$3"
+    mkdir -p "${snap_dir}/op_host" "${snap_dir}/op_kernel"
+    local rels=(
+        "op_host/${snake}_def.cpp"
+        "op_host/${snake}_infershape.cpp"
+        "op_host/${snake}_tiling.cpp"
+        "op_kernel/${snake}_tiling_data.h"
+        "op_kernel/${snake}_tiling_key.h"
+        "op_kernel/${snake}.cpp"
+        "op_kernel/${snake}.h"
+    )
+    local rel
+    for rel in "${rels[@]}"; do
+        if [[ -f "${op_code}/${rel}" ]]; then
+            cp -p "${op_code}/${rel}" "${snap_dir}/${rel}"
+        fi
+    done
+}
+
+cmd_record() {
+    local op_name="${1:-ConcatD}"
+    local case_idx="${2:-0}"
+    local label="${3:-experiment}"
+    local op_root="${LOCAL_ROOT}/${op_name}"
+    local op_code="${op_root}/code"
+    if [[ ! -d "${op_code}" ]]; then
+        echo "[ERROR] 本地算子工程不存在: ${op_code}"
+        exit 1
+    fi
+
+    local snake
+    snake=$(python3 -c "import re,sys; s=sys.argv[1]; print(re.sub(r'(?<!^)(?=[A-Z])','_',s).lower())" "${op_name}")
+    local pkg_name="${snake}_custom"
+
+    local warmup="${WARMUP:-5}"
+    local launch_count="${LAUNCH_COUNT:-1}"
+    local acc_status="${ACC:-${ACCURACY:-pending}}"
+    local scope_status="${SCOPE:-pending}"
+    local stability_notes="${STABILITY:-warmup=${warmup},launches=${launch_count}}"
+    local change_note="${NOTE:-}"
+    local exp_status="${STATUS:-}"
+    local exp_hypothesis="${HYPOTHESIS:-}"
+    local roofline_us="${ROOFLINE_US:-}"
+
+    local git_rev="nogit"
+    if git -C "${LOCAL_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        local dirty_flag=""
+        if [[ -n "$(git -C "${LOCAL_ROOT}" status --porcelain -- "${op_name}/code" 2>/dev/null || true)" ]]; then
+            dirty_flag="-dirty"
+        fi
+        git_rev="$(git -C "${LOCAL_ROOT}" rev-parse --short HEAD 2>/dev/null || echo nogit)${dirty_flag}"
+    fi
+
+    local code_sha
+    code_sha=$(python3 - "${op_code}" "${snake}" <<'PYEOF'
+import hashlib
+import sys
+from pathlib import Path
+
+op_code = Path(sys.argv[1])
+snake = sys.argv[2]
+rels = [
+    f"op_host/{snake}_def.cpp",
+    f"op_host/{snake}_infershape.cpp",
+    f"op_host/{snake}_tiling.cpp",
+    f"op_kernel/{snake}_tiling_data.h",
+    f"op_kernel/{snake}_tiling_key.h",
+    f"op_kernel/{snake}.cpp",
+    f"op_kernel/{snake}.h",
+]
+h = hashlib.sha256()
+missing = 0
+for r in rels:
+    p = op_code / r
+    if p.is_file():
+        h.update(r.encode("utf-8"))
+        h.update(p.read_bytes())
+    else:
+        missing += 1
+digest = h.hexdigest()[:12]
+print(f"{digest}-missing{missing}" if missing else digest)
+PYEOF
+)
+
+    local case_desc
+    case_desc=$(python3 - "${op_code}" "${case_idx}" <<'PYEOF'
+import json
+import sys
+from pathlib import Path
+
+op_code = Path(sys.argv[1])
+idx = sys.argv[2]
+desc = f"case_{idx}"
+case_json = op_code / "samples" / "case.json"
+sample_py = op_code / "samples" / "sample.py"
+if case_json.is_file():
+    try:
+        data = json.loads(case_json.read_text(encoding="utf-8", errors="replace"))
+        cases = data if isinstance(data, list) else data.get("cases", [])
+        i = int(idx)
+        if isinstance(cases, list) and 0 <= i < len(cases):
+            desc = json.dumps(cases[i], ensure_ascii=False, separators=(",", ":"))[:160]
+    except Exception:
+        pass
+elif sample_py.is_file():
+    desc = f"case_{idx} (samples/sample.py)"
+print(desc)
+PYEOF
+)
+
+    local ts safe_label run_id run_dir csv_dir
+    ts=$(date -u +"%Y%m%d_%H%M%S")
+    safe_label=$(echo "${label}" | tr -cs 'A-Za-z0-9_.-' '_' | sed 's/^_//;s/_$//')
+    if [[ -z "${safe_label}" ]]; then
+        safe_label="exp"
+    fi
+    run_id="${ts}_${safe_label}"
+    run_dir="${op_root}/perf_records/${run_id}"
+    csv_dir="${run_dir}/csv"
+    mkdir -p "${csv_dir}"
+    _save_7file_snapshot "${op_code}" "${snake}" "${run_dir}/snapshot"
+
+    local compile_cmd target_app skip_examples=0
+    if [[ -n "${BENCH_BIN:-}" ]]; then
+        skip_examples=1
+        compile_cmd="bash build.sh -c ${SOC_VERSION} -j${COMPILE_JOBS}"
+        target_app="${BENCH_BIN} ${BENCH_ARGS:+${BENCH_ARGS} }\${DEVICE_ID:-0} ${case_idx}"
+    else
+        compile_cmd="bash build.sh -c ${SOC_VERSION} -j${COMPILE_JOBS} && cmake -S examples -B examples/build && cmake --build examples/build --parallel ${COMPILE_JOBS}"
+        target_app="./examples/build/sample ./samples/build \${DEVICE_ID:-0} ${case_idx}"
+    fi
+    local run_cmd="msprof op --output=/tmp/opdev_rec_${op_name} --warm-up=${warmup} --launch-count=${launch_count} --aic-metrics=Default,Occupancy,Roofline ${target_app}"
+
+    if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+        cmd_build "${op_name}"
+    fi
+    device_gate || exit 3
+    echo "[opdev:record] 在 ${SOC_VERSION} 采集可复现性能实验 (run_id=${run_id}, case=${case_idx}, warmup=${warmup}, launch=${launch_count}${BENCH_BIN:+, harness=BENCH_BIN})..."
+    local remote_meta
+    remote_meta=$(remote_shell "${op_name}" "
+        export ASCEND_CUSTOM_OPP_PATH=\$PWD/build/packages/vendors/${pkg_name}\${ASCEND_CUSTOM_OPP_PATH:+:\$ASCEND_CUSTOM_OPP_PATH}
+        export LD_LIBRARY_PATH=\$PWD/build/packages/vendors/${pkg_name}/op_api/lib:\$ASCEND_HOME_PATH/lib64:\${LD_LIBRARY_PATH:-}
+        if [[ \"${SKIP_BUILD:-0}\" != \"1\" && \"${skip_examples}\" != \"1\" ]]; then
+            cmake -S examples -B examples/build >/dev/null && cmake --build examples/build --parallel ${COMPILE_JOBS} >/dev/null
+            python3 samples/sample.py generate --directory samples/build >/dev/null
+        fi
+        PROF_DIR=/tmp/opdev_rec_${op_name}
+        rm -rf \"\${PROF_DIR}\" && mkdir -m 700 \"\${PROF_DIR}\"
+        # 注：msprof op 在 CANNLab 容器内恒定失败（见 docs/PROFILING_TOOLCHAIN_PROBE.md），直接走 msprof --application
+        MSPROF_OP_OK=0
+        if [[ \"\${MSPROF_OP_OK}\" != \"1\" ]]; then
+            echo \"[opdev:record] msprof op 不可用或无有效 duration，回退至 msprof --application --aic-metrics=PipeUtilization...\"
+            rm -rf \"\${PROF_DIR}\" && mkdir -m 700 \"\${PROF_DIR}\"
+            ACTUAL_RUN_CMD=\"msprof --output=/tmp/opdev_rec_${op_name} --application=\\\"${target_app}\\\" --aic-metrics=PipeUtilization\"
+            if ! msprof --output=\"\${PROF_DIR}\" --application=\"${target_app}\" --aic-metrics=PipeUtilization >/tmp/opdev_msprof_app_${op_name}.log 2>&1; then
+                tail -n 30 /tmp/opdev_msprof_${op_name}.log || true
+                tail -n 30 /tmp/opdev_msprof_app_${op_name}.log || true
+                exit 1
+            fi
+        fi
+        CANN_VER=\"unknown\"
+        for f in \"\${ASCEND_HOME_PATH}/version.cfg\" \"\${ASCEND_HOME_PATH}/ascend_toolkit_install.info\" \"\${ASCEND_HOME_PATH}/../version.cfg\" \"\${ASCEND_HOME_PATH}/aarch64-linux/ascend_toolkit_install.info\" \"\${ASCEND_HOME_PATH}/x86_64-linux/ascend_toolkit_install.info\"; do
+            if [[ -f \"\${f}\" ]]; then
+                CANN_VER=\$(grep -E '^(version|Version|CANN|toolkit_version)=' \"\${f}\" 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '\r ')
+                if [[ -z \"\${CANN_VER}\" ]]; then
+                    CANN_VER=\$(head -n 1 \"\${f}\" | tr -d '\r ')
+                fi
+                break
+            fi
+        done
+        CHIP_NAME=\$(npu-smi info 2>/dev/null | grep -oE 'Ascend[0-9A-Za-z_]+|910B[0-9A-Za-z]*|310B[0-9A-Za-z]*' | head -n 1 || true)
+        echo \"RECORD_META_CANN=\${CANN_VER}\"
+        echo \"RECORD_META_CHIP=\${CHIP_NAME:-${SOC_VERSION}}\"
+        echo \"RECORD_META_RUN_CMD=\${ACTUAL_RUN_CMD}\"
+    ")
+    echo "${remote_meta}" | grep -v '^RECORD_META_' || true
+
+    local cann_version soc_actual actual_run_cmd
+    cann_version=$(echo "${remote_meta}" | awk -F= '/^RECORD_META_CANN=/{print $2; exit}')
+    soc_actual=$(echo "${remote_meta}" | awk -F= '/^RECORD_META_CHIP=/{print $2; exit}')
+    actual_run_cmd=$(echo "${remote_meta}" | sed -n 's/^RECORD_META_RUN_CMD=//p' | head -n 1)
+    [[ -z "${cann_version}" ]] && cann_version="unknown"
+    [[ -z "${soc_actual}" ]] && soc_actual="${SOC_VERSION}"
+    [[ -n "${actual_run_cmd}" ]] && run_cmd="${actual_run_cmd}"
+
+    echo "[opdev:record] 拉取 msprof CSV 至 ${csv_dir}..."
+    rsync -avz --prune-empty-dirs --include='*/' --include='*.csv' --exclude='*' \
+        "${REMOTE_HOST}:/tmp/opdev_rec_${op_name}/" "${csv_dir}/" | tail -n 15 || true
+
+    local extra_args=()
+    [[ -n "${exp_status}" ]] && extra_args+=(--status "${exp_status}")
+    [[ -n "${exp_hypothesis}" ]] && extra_args+=(--hypothesis "${exp_hypothesis}")
+    [[ -n "${roofline_us}" ]] && extra_args+=(--roofline-us "${roofline_us}")
+
+    python3 "${LOCAL_ROOT}/scripts/perf_record.py" summarize \
+        --op-name "${op_name}" \
+        --run-id "${run_id}" \
+        --label "${label}" \
+        --csv-dir "${csv_dir}" \
+        --out-dir "${run_dir}" \
+        --tuning-log "${op_root}/TUNING_LOG.md" \
+        --records-dir "${op_root}/perf_records" \
+        --git-rev "${git_rev}" \
+        --code-sha "${code_sha}" \
+        --case-idx "${case_idx}" \
+        --case-desc "${case_desc}" \
+        --soc "${soc_actual}" \
+        --cann-version "${cann_version}" \
+        --compile-cmd "${compile_cmd}" \
+        --run-cmd "${run_cmd}" \
+        --warmup "${warmup}" \
+        --launch-count "${launch_count}" \
+        --accuracy-status "${acc_status}" \
+        --scope-status "${scope_status}" \
+        --stability-notes "${stability_notes}" \
+        --change-note "${change_note}" \
+        "${extra_args[@]}"
+
+    if [[ -n "${REF_EXP:-}" && "${SKIP_BUILD:-0}" != "1" ]]; then
+        local fb_outcome="${exp_status^^}"
+        [[ -z "${fb_outcome}" ]] && fb_outcome="ACCEPTED"
+        if [[ "${fb_outcome}" == "ACCEPTED" || "${fb_outcome}" == "REVERTED" ]]; then
+            local fb_meta fb_delta fb_metric
+            fb_meta=$(python3 - "${run_dir}/record.json" <<'PYEOF'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.is_file():
+    print("|")
+    raise SystemExit(0)
+d = json.loads(p.read_text(encoding="utf-8"))
+dp = d.get("baseline_comparison", {}).get("delta_pct")
+dur = d.get("metrics", {}).get("task_duration_us")
+cidx = d.get("case_idx")
+print(f"{'' if dp is None else dp}|case{cidx}={dur}us")
+PYEOF
+)
+            fb_delta="${fb_meta%%|*}"
+            fb_metric="${fb_meta#*|}"
+            cmd_exp_feedback "${REF_EXP}" "${op_name}" "${fb_outcome}" "${fb_delta}" "${fb_metric}" --round "${label}" || true
+        fi
+    fi
+}
+
+cmd_suite_record() {
+    local op_name="${1:-ConcatD}"
+    local label="${2:-suite}"
+    local cases_csv="${3:-${SUITE_CASES:-}}"
+    local op_root="${LOCAL_ROOT}/${op_name}"
+    local op_code="${op_root}/code"
+    if [[ ! -d "${op_code}" ]]; then
+        echo "[ERROR] 本地算子工程不存在: ${op_code}"
+        exit 1
+    fi
+
+    if [[ -z "${cases_csv}" ]]; then
+        cases_csv=$(python3 - "${op_code}" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+sample_py = Path(sys.argv[1]) / "samples" / "sample.py"
+if not sample_py.is_file():
+    print("0")
+    raise SystemExit(0)
+text = sample_py.read_text(encoding="utf-8", errors="replace")
+# Count dict(...) entries in CASES if present
+m = re.search(r"CASES\s*=\s*\[(.*?)\n\]", text, re.S)
+if not m:
+    print("0")
+    raise SystemExit(0)
+n = len(re.findall(r"\bdict\s*\(", m.group(1)))
+if n <= 1:
+    print("0")
+else:
+    idxs = sorted({0, 1, n // 3, (2 * n) // 3, n - 1})
+    print(",".join(str(i) for i in idxs if 0 <= i < n))
+PYEOF
+)
+    fi
+
+    echo "[opdev:suite-record] ${op_name} label=${label} cases=[${cases_csv}] (单次编译 + 串行 910B3 采集${BENCH_BIN:+, harness=BENCH_BIN})"
+    cmd_build "${op_name}"
+    if [[ -z "${BENCH_BIN:-}" ]]; then
+        local snake pkg_name
+        snake=$(python3 -c "import re,sys; s=sys.argv[1]; print(re.sub(r'(?<!^)(?=[A-Z])','_',s).lower())" "${op_name}")
+        pkg_name="${snake}_custom"
+        remote_shell "${op_name}" "
+            export ASCEND_CUSTOM_OPP_PATH=\$PWD/build/packages/vendors/${pkg_name}\${ASCEND_CUSTOM_OPP_PATH:+:\$ASCEND_CUSTOM_OPP_PATH}
+            export LD_LIBRARY_PATH=\$PWD/build/packages/vendors/${pkg_name}/op_api/lib:\$ASCEND_HOME_PATH/lib64:\${LD_LIBRARY_PATH:-}
+            cmake -S examples -B examples/build >/dev/null && cmake --build examples/build --parallel ${COMPILE_JOBS} >/dev/null
+            python3 samples/sample.py generate --directory samples/build >/dev/null
+        "
+    fi
+
+    IFS=',' read -r -a case_arr <<< "${cases_csv}"
+    local cidx
+    for cidx in "${case_arr[@]}"; do
+        cidx=$(echo "${cidx}" | tr -d ' ')
+        [[ -z "${cidx}" ]] && continue
+        SKIP_BUILD=1 cmd_record "${op_name}" "${cidx}" "${label}"
+    done
+
+    python3 "${LOCAL_ROOT}/scripts/perf_record.py" suite \
+        "${op_root}/perf_records" \
+        --label "${label}" \
+        --tuning-log "${op_root}/TUNING_LOG.md"
+
+    if [[ -n "${REF_EXP:-}" ]]; then
+        local fb_outcome="${STATUS:-ACCEPTED}"
+        fb_outcome="${fb_outcome^^}"
+        if [[ "${fb_outcome}" == "ACCEPTED" || "${fb_outcome}" == "REVERTED" ]]; then
+            local fb_meta fb_delta fb_metric
+            fb_meta=$(python3 - "${op_root}/perf_records/suites" <<'PYEOF'
+import json, sys
+from pathlib import Path
+sdir = Path(sys.argv[1])
+files = sorted(sdir.glob("*.json")) if sdir.is_dir() else []
+if not files:
+    print("|")
+    raise SystemExit(0)
+d = json.loads(files[-1].read_text(encoding="utf-8"))
+sp = d.get("geomean_speedup_vs_baseline")
+delta = round((1.0 / sp - 1.0) * 100.0, 2) if (sp and sp > 0) else ""
+metric = f"suite({d.get('label')}, n={d.get('case_count')}) geomean={d.get('geomean_duration_us')}us speedup={sp}x worst={d.get('worst_delta_pct')}%"
+print(f"{delta}|{metric}")
+PYEOF
+)
+            fb_delta="${fb_meta%%|*}"
+            fb_metric="${fb_meta#*|}"
+            cmd_exp_feedback "${REF_EXP}" "${op_name}" "${fb_outcome}" "${fb_delta}" "${fb_metric}" --round "${label}" || true
+        fi
+    fi
+}
+
+cmd_compare() {
+    local op_name="${1:-ConcatD}"
+    shift || true
+    local records_dir="${LOCAL_ROOT}/${op_name}/perf_records"
+    if [[ ! -d "${records_dir}" ]]; then
+        echo "[ERROR] 性能记录目录不存在: ${records_dir} (请先运行 ./scripts/opdev record ${op_name})"
+        exit 1
+    fi
+    python3 "${LOCAL_ROOT}/scripts/perf_record.py" compare "${records_dir}" "$@"
+}
+
+cmd_digest() {
+    local op_name="${1:-ConcatD}"
+    shift || true
+    local records_dir="${LOCAL_ROOT}/${op_name}/perf_records"
+    if [[ ! -d "${records_dir}" ]]; then
+        echo "[ERROR] 性能记录目录不存在: ${records_dir} (请先运行 ./scripts/opdev record ${op_name})"
+        exit 1
+    fi
+    python3 "${LOCAL_ROOT}/scripts/perf_record.py" digest "${records_dir}" "$@"
+    local is_json=0 arg
+    for arg in "$@"; do
+        [[ "${arg}" == "json" || "${arg}" == "--format=json" ]] && is_json=1
+    done
+    local kb_file="${LOCAL_ROOT}/docs/experience/playbook.jsonl"
+    if [[ "${is_json}" == "0" && -f "${kb_file}" ]]; then
+        echo ""
+        python3 "${LOCAL_ROOT}/scripts/exp_kb.py" query \
+            --kb "${kb_file}" \
+            --op "${op_name}" \
+            --records-dir "${records_dir}" \
+            --top-k 5 || true
+    fi
+}
+
+cmd_exp_query() {
+    local op_name="${1:-ConcatD}"
+    shift || true
+    local kb_file="${LOCAL_ROOT}/docs/experience/playbook.jsonl"
+    local records_dir="${LOCAL_ROOT}/${op_name}/perf_records"
+    local extra=()
+    [[ -d "${records_dir}" ]] && extra+=(--records-dir "${records_dir}")
+    python3 "${LOCAL_ROOT}/scripts/exp_kb.py" query --kb "${kb_file}" --op "${op_name}" "${extra[@]}" "$@"
+}
+
+cmd_exp_distill() {
+    local op_name="${1:-ConcatD}"
+    shift || true
+    local kb_file="${LOCAL_ROOT}/docs/experience/playbook.jsonl"
+    local records_dir="${LOCAL_ROOT}/${op_name}/perf_records"
+    python3 "${LOCAL_ROOT}/scripts/exp_kb.py" distill --kb "${kb_file}" --op "${op_name}" --records-dir "${records_dir}" "$@"
+}
+
+cmd_exp_feedback() {
+    local card_id="${1:?用法: opdev exp-feedback <CardID> <OpName> <ACCEPTED|REVERTED> [delta_pct] [metric]}"
+    local op_name="${2:?缺少 OpName}"
+    local outcome="${3:?缺少 ACCEPTED|REVERTED}"
+    local delta_pct="${4:-}"
+    local metric="${5:-}"
+    shift 3 || true
+    [[ $# -ge 1 ]] && shift
+    [[ $# -ge 1 ]] && shift
+    local kb_file="${LOCAL_ROOT}/docs/experience/playbook.jsonl"
+    local md_file="${LOCAL_ROOT}/docs/experience/PLAYBOOK.md"
+    local args=("${card_id}" --kb "${kb_file}" --render-md "${md_file}" --op "${op_name}" --outcome "${outcome}")
+    [[ -n "${delta_pct}" ]] && args+=(--delta-pct "${delta_pct}")
+    [[ -n "${metric}" ]] && args+=(--metric "${metric}")
+    python3 "${LOCAL_ROOT}/scripts/exp_kb.py" feedback "${args[@]}" "$@"
+}
+
+cmd_exp_render() {
+    python3 "${LOCAL_ROOT}/scripts/exp_kb.py" render \
+        --kb "${LOCAL_ROOT}/docs/experience/playbook.jsonl" \
+        --out "${LOCAL_ROOT}/docs/experience/PLAYBOOK.md"
+}
+
+cmd_revert() {
+    local op_name="${1:-ConcatD}"
+    local target_run="${2:-}"
+    local reason="${3:-performance or gate regression}"
+    local op_root="${LOCAL_ROOT}/${op_name}"
+    local op_code="${op_root}/code"
+    local records_dir="${op_root}/perf_records"
+    if [[ ! -d "${records_dir}" ]]; then
+        echo "[ERROR] 性能记录目录不存在: ${records_dir}"
+        exit 1
+    fi
+
+    local mark_args=("${records_dir}" --status REVERTED --reason "${reason}" --tuning-log "${op_root}/TUNING_LOG.md" --print-restore-snapshot)
+    if [[ -n "${target_run}" ]]; then
+        if [[ -d "${records_dir}/${target_run}" ]]; then
+            mark_args+=(--run-id "${target_run}")
+        else
+            mark_args+=(--label "${target_run}")
+        fi
+    fi
+
+    local mark_out
+    mark_out=$(python3 "${LOCAL_ROOT}/scripts/perf_record.py" mark "${mark_args[@]}")
+    echo "${mark_out}" | grep -v '^RESTORE_SNAPSHOT=' || true
+
+    local restore_snap
+    restore_snap=$(echo "${mark_out}" | awk -F= '/^RESTORE_SNAPSHOT=/{print $2; exit}')
+    if [[ -z "${restore_snap}" || ! -d "${restore_snap}" ]]; then
+        echo "[WARN] 未找到可用于还原的先前 BASELINE/ACCEPTED 快照，仅标记 REVERTED；请手动检查 ${op_code}。"
+        return 0
+    fi
+
+    echo "[opdev:revert] 从快照还原 7 核心文件: ${restore_snap} -> ${op_code}"
+    local sub
+    for sub in op_host op_kernel; do
+        if [[ -d "${restore_snap}/${sub}" ]]; then
+            cp -f "${restore_snap}/${sub}"/* "${op_code}/${sub}/"
+        fi
+    done
+    if [[ -n "${REF_EXP:-}" ]]; then
+        cmd_exp_feedback "${REF_EXP}" "${op_name}" REVERTED "" "${reason}" --round "${target_run:-revert}" --note "${reason}" || true
+    fi
+    echo "[opdev:revert] 源码还原与 REVERTED 归档完成。"
+}
+
+COMMAND="${1:-help}"
+shift || true
+
+case "${COMMAND}" in
+    probe)        cmd_probe "$@" ;;
+    sync)         cmd_sync "$@" ;;
+    build)        cmd_build "$@" ;;
+    test)         cmd_test "$@" ;;
+    ut)           cmd_ut "$@" ;;
+    sanitize)     cmd_sanitize "$@" ;;
+    profile)      cmd_profile "$@" ;;
+    metrics)      cmd_metrics "$@" ;;
+    sim)          cmd_sim "$@" ;;
+    record)       cmd_record "$@" ;;
+    suite-record) cmd_suite_record "$@" ;;
+    compare)      cmd_compare "$@" ;;
+    digest)       cmd_digest "$@" ;;
+    revert)       cmd_revert "$@" ;;
+    exp-query)    cmd_exp_query "$@" ;;
+    exp-distill)  cmd_exp_distill "$@" ;;
+    exp-feedback) cmd_exp_feedback "$@" ;;
+    exp-render)   cmd_exp_render "$@" ;;
+    pull)     cmd_pull "$@" ;;
+    export)   cmd_export "$@" ;;
+    clean)    cmd_clean "$@" ;;
+    log)      cmd_log "$@" ;;
+    inspect)  cmd_inspect "$@" ;;
+    search)   cmd_search "$@" ;;
+    help|-h|--help) show_help ;;
+    *)
+        echo "[ERROR] 未知命令: ${COMMAND}"
+        show_help
+        exit 1
+        ;;
+esac
