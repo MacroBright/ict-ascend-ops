@@ -48,6 +48,8 @@ ops=$(git -C "$CLOUD" ls-tree -d --name-only HEAD | grep -vE '^\.' || true)
     [ -e "$f" ] && printf '%s\n' "$f"
   done
   for op in $ops; do
+    # 只处理真正的算子目录（云端顶层还有 docs/、scripts/ 等非算子目录）
+    [ -d "$LOCAL/$op/code" ] || continue
     for f in "$LOCAL/$op"/code/op_host/*.cpp "$LOCAL/$op"/code/op_kernel/*.cpp \
              "$LOCAL/$op"/code/op_kernel/*.h; do
       [ -e "$f" ] && printf '%s\n' "$f"
@@ -56,9 +58,11 @@ ops=$(git -C "$CLOUD" ls-tree -d --name-only HEAD | grep -vE '^\.' || true)
       [ -f "$LOCAL/$op/$d.md" ] && printf '%s\n' "$LOCAL/$op/$d.md"
     done
   done
+  true
 } | sed "s|^$LOCAL/||" | LC_ALL=C sort -u > "$FILES"
 [ -s "$FILES" ] || die "白名单为空，检查 $LOCAL 目录"
-echo "白名单文件数: $(wc -l < "$FILES")（算子 $(echo "$ops" | wc -w) 个）"
+op_count=$(printf '%s\n' $ops | while IFS= read -r o; do [ -d "$LOCAL/$o/code" ] && echo "$o" || true; done | wc -l)
+echo "白名单文件数: $(wc -l < "$FILES")（算子 ${op_count} 个）"
 
 # ---- 2. 比对 ----
 changed=0
