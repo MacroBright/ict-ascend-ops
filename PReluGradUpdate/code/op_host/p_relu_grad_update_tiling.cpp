@@ -32,7 +32,9 @@ constexpr uint32_t WS_SYS_SIZE = 0U;
 constexpr uint64_t RESERVED_UB_BYTES = 24576ULL;   // 16 KB 安全余量 + 8 KB Select Mode 1/2 隐式临时 UB
 constexpr uint64_t SCALAR_AUX_UB_BYTES = 128ULL;   // scalarRaw(32B) + scalarFp32(32B) + 64B 余量
 constexpr uint64_t MIN_BYTES_PER_CORE = 4096ULL;   // 基准粒度（>16KB 档保持 4KB，避免过度切分）
-constexpr uint64_t MIN_BYTES_PER_CORE_TINY = 2048ULL; // R3: <=16KB 档用 2KB 粒度，继续放开 4~16KB 多核分发
+// R9（2026-12-09）：2048 -> 8192。线上实测 MML 显示法官机每核有固定会合/发射税（~30us），
+// 因此 4~16KB 档减少核数再验一次；对应 16KB 从 8 核降到 2 核。
+constexpr uint64_t MIN_BYTES_PER_CORE_TINY = 8192ULL;
 constexpr uint64_t MAX_WEIGHT_CACHE_C = 4096ULL;   // 常驻 UB 权重缓存上限
 constexpr uint64_t MAX_PAD_BLOCK_COUNT = 4095ULL;  // DataCopyPad blockCount 硬件上限
 constexpr uint64_t VECTOR_ALIGN_ELEMS = 64ULL;     // Compares 256B 对齐 (64 * 4B)
