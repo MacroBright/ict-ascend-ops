@@ -40,6 +40,10 @@ ops=$(git -C "$CLOUD" ls-tree -d --name-only HEAD | grep -vE '^\.' || true)
   for f in "$LOCAL"/scripts/opdev \
            "$LOCAL"/scripts/sync_cloud.sh \
            "$LOCAL"/scripts/swarm/perf_aggregate.py \
+           "$LOCAL"/scripts/swarm/matrix_gen.py \
+           "$LOCAL"/scripts/swarm/matrix_run.sh \
+           "$LOCAL"/scripts/swarm/matrix_bench_run.sh \
+           "$LOCAL"/scripts/swarm/bench_coldwarm.sh \
            "$LOCAL"/scripts/swarm/device_gate.sh \
            "$LOCAL"/scripts/swarm/pystub/tensorflow/__init__.py \
            "$LOCAL"/scripts/swarm/pystub/tensorflow/python/__init__.py \
