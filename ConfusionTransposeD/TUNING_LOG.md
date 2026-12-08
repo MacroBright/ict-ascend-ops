@@ -52,7 +52,26 @@
 
 **待尝试（按 ROI）**
 
-- [ ] **H1（最高）修 `ROUTE_TRANSPOSE_2D` 的 66us**：`d3_8x16x32` 只有 4096 元素却要 66.7us，
+- [ ] **H1（最高，已定位到行）修 FP32 转置走了「逐元素标量循环」**
+      `confusion_transpose_d.h:549-559`（`ProcessTranspose2DTile` 的 `else` 分支，即 `sizeof(T)==4`）：
+      ```cpp
+      for (uint32_t m = 0U; m < curM; ++m) {
+          const uint32_t srcRowBase = m * ubK;
+          for (uint32_t k = 0U; k < curK; ++k) {
+              outLocal.SetValue(k * ubM + m, inLocal.GetValue(srcRowBase + k));
+          }
+      }
+      ```
+      对 `d3_8x16x32`：16 个 tile × 16×16 = 4096 次 `GetValue`+`SetValue`，
+      实测 66.66us / 4096 ≈ **16ns/元素**，与"标量 UB 读写 ~8ns/次 × 2"完全吻合 → **这就是 66us 的全部来源**。
+      **相比之下 `sizeof(T)==2` 的分支用的是 `TransDataTo5HD`（硬件转置），所以 FP16 不受影响。**
+      **修法（已有现成参考实现）**：把标量循环换成 `TransDataTo5HD`。
+      `PadV3Grad/code/op_kernel/pad_v3_grad.h:4071-4112` 的 `Transpose2D5HD<U>` 已同时支持
+      2 字节与 4 字节（4 字节分支：16 行 × 8 列块，`dstRepStride=2`，`dstList` 用 `2i / 2i+1` 配对）。
+      可直接把该模板搬进 `confusion_transpose_d.h`，用它替换 else 分支。
+      **预期：`d3_8x16x32` 66.66 → ~10us（−85%）、`d2_64x128` 65.46 → ~10us**；纯搬运算子，**bit-exact，零精度风险**。
+      > 若官网隐藏用例含 2D/3D 转置，这一条的价值远大于任何人微调。
+- [ ] ~~H1（旧）修 `ROUTE_TRANSPOSE_2D` 的 66us~~：`d3_8x16x32` 只有 4096 元素却要 66.7us，
       先做消融确认是「逐 tile 循环次数过多」还是「每 tile 都有固定握手」。
       目标 ≤12us。
 - [ ] H2 官方形状 `s_2345` 6.90 → 目标 ≤5.5us（占比最大的是 8 批搬运，见 DEAD-END-02 的教训）。
