@@ -27,8 +27,8 @@ declare -A SHORT=(
   [PReluGradUpdate]=prelu [CtcLossV2]=ctc
 )
 declare -A NCASE=(
-  [LayerNormV3]=10 [StridedSliceGrad]=7 [SyncBatchNormGatherStats]=6
-  [MultilabelMarginLoss]=7 [ConfusionTransposeD]=6 [QuantUpdateScatter]=5
+  [LayerNormV3]=14 [StridedSliceGrad]=7 [SyncBatchNormGatherStats]=6
+  [MultilabelMarginLoss]=12 [ConfusionTransposeD]=6 [QuantUpdateScatter]=5
   [PReluGradUpdate]=13 [CtcLossV2]=8
 )
 S="${SHORT[$OP]:-}"
