@@ -7,7 +7,9 @@
 #   * 只同步团队台账 SCOREBOARD.md
 #   * 同步 docs/*.md（调优方法论、工具说明、阶段计划）
 #   * 同步共享调优工具白名单（scripts/opdev、scripts/swarm/perf_aggregate.py、
-#     scripts/swarm/pystub/、scripts/swarm/device_gate.sh、scripts/sync_cloud.sh）
+#     scripts/swarm/pystub/、scripts/swarm/device_gate.sh、
+#     scripts/swarm/floor_ablation.sh + ablation_report.py + _ablate_patch.py（三点消融仪器）、
+#     scripts/sync_cloud.sh）
 #   * 绝不同步：agent/IDE 配置（.agent/ .agents/ .claude/ .swarm/ .vscode/ GEMINI.md、
 #     .opdev.conf）、个人实例脚本（cannlab_power.sh / cannlab_watchdog.sh，含个人实例 ID）、
 #     本地 README/AGENTS 版本、perf_records 原始 CSV/raw 目录、
@@ -45,6 +47,9 @@ ops=$(git -C "$CLOUD" ls-tree -d --name-only HEAD | grep -vE '^\.' || true)
            "$LOCAL"/scripts/swarm/matrix_bench_run.sh \
            "$LOCAL"/scripts/swarm/bench_coldwarm.sh \
            "$LOCAL"/scripts/swarm/device_gate.sh \
+           "$LOCAL"/scripts/swarm/floor_ablation.sh \
+           "$LOCAL"/scripts/swarm/ablation_report.py \
+           "$LOCAL"/scripts/swarm/_ablate_patch.py \
            "$LOCAL"/scripts/swarm/pystub/tensorflow/__init__.py \
            "$LOCAL"/scripts/swarm/pystub/tensorflow/python/__init__.py \
            "$LOCAL"/scripts/swarm/pystub/tensorflow/python/ops/__init__.py \

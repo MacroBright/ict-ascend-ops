@@ -263,7 +263,10 @@ inline uint64_t ComputeWeightCacheBytes(uint64_t dimC, uint32_t elemBytes)
 inline uint64_t ChooseUsedCores(uint64_t coreNum, uint64_t taskCount, uint64_t totalBytes)
 {
     // R3 分层粒度：<=16KB 用 2KB（避免小档 1 核串行），>16KB 用 4KB（避免 64KB 档 32 核过切分）
-    const uint64_t granularity = (totalBytes <= 4096ULL) ? 256ULL : ((totalBytes <= 16384ULL) ? MIN_BYTES_PER_CORE_TINY : MIN_BYTES_PER_CORE);
+    // R8（2026-12-09）: <=4KB 档改为单核。三点消融实测（docs/STRUCT_ROUND_FINDINGS.md §2.3）：
+    //   同一 kernel 判分用例走 3 核时纯 launch 地板 3.66us、走 1 核时 2.7~2.9us，差 0.87us；
+    //   1KB 级数据单核足以完成，多核只是分摊调度开销。4~16KB 与 >16KB 两档不变。
+    const uint64_t granularity = (totalBytes <= 4096ULL) ? totalBytes : ((totalBytes <= 16384ULL) ? MIN_BYTES_PER_CORE_TINY : MIN_BYTES_PER_CORE);
     uint64_t byteCap = totalBytes / granularity;
     if (byteCap == 0ULL) {
         byteCap = 1ULL;

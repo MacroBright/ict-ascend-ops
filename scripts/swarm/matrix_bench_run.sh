@@ -24,10 +24,12 @@ OUT="${ROOT}/${OP}/perf_records/${TS}_benchmatrix"
 declare -A SHORT=(
   [LayerNormV3]=ln3 [StridedSliceGrad]=ssg [SyncBatchNormGatherStats]=sbn
   [MultilabelMarginLoss]=mml [ConfusionTransposeD]=ctd [QuantUpdateScatter]=qus
+  [PReluGradUpdate]=prelu [CtcLossV2]=ctc
 )
 declare -A NCASE=(
   [LayerNormV3]=10 [StridedSliceGrad]=7 [SyncBatchNormGatherStats]=6
   [MultilabelMarginLoss]=6 [ConfusionTransposeD]=6 [QuantUpdateScatter]=5
+  [PReluGradUpdate]=13 [CtcLossV2]=6
 )
 S="${SHORT[$OP]:-}"
 [[ -n "$S" ]] || { echo "[ERR] 未知算子 $OP"; exit 2; }
@@ -36,6 +38,11 @@ SRC="${ROOT}/.swarm/bench_src/bench_${S}.cpp"
 [[ -n "$IDXS" ]] || IDXS=$(seq 0 $(( ${NCASE[$OP]} - 1 )) | tr '\n' ' ')
 
 snake=$(echo "$OP" | sed -E 's/([a-z0-9])([A-Z])/\1_\2/g' | tr '[:upper:]' '[:lower:]')
+# 包名特例：PReluGradUpdate 的 vendor 包是 p_relu_grad_update（P + Relu），
+# 通用驼峰转换会得到 prelu_grad_update，找不到 op_api 头文件。
+case "$OP" in
+  PReluGradUpdate) snake=p_relu_grad_update ;;
+esac
 PKG="${REMOTE_DIR}/${OP}/code/build/packages/vendors/${snake}_custom"
 
 echo "[benchmatrix] ${OP} (${S}) cases=[${IDXS}]"
