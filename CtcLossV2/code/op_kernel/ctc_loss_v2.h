@@ -22,6 +22,9 @@ namespace NsCtcLossV2 {
 
 using namespace AscendC;
 
+// R2: logsumexp 全 -inf 保护用的有限地板（远离 -inf，避免 NaN）
+constexpr float FINITE_FLOOR = -3.0e38f;
+
 constexpr int32_t BUFFER_NUM = 2;
 constexpr uint32_t MAX_PAD_BLOCK_COUNT = 4095U;
 constexpr uint64_t MAX_DATACOPY_BLOCKS = 65535ULL;
@@ -1095,9 +1098,11 @@ __aicore__ inline void CtcLossV2<TProb, TIdx>::ProcessSmallSUbDp()
                         Max(maxAlpha, maxAlpha, la3, activeAlign);
                         PipeBarrier<PIPE_V>();
 
-                        CompareScalar(notNegInfMask, maxAlpha, negInf, CMPMODE::NE, activeAlign);
-                        PipeBarrier<PIPE_V>();
-                        Select(maxAlpha, notNegInfMask, maxAlpha, 0.0f, SELMODE::VSEL_TENSOR_SCALAR_MODE, activeAlign);
+                        // R2: 全 -inf 保护改为「有限地板夹取」——省掉 Compare+Select 两条指令。
+                        //     三条都是 -inf 时 maxAlpha 被夹到 -3e38（有限），于是
+                        //     Sub=(-inf)-(-3e38)=-inf、Exp->0、Ln(0)=-inf、再加回 -3e38 仍为 -inf，
+                        //     结果与原先"显式 Select 成 negInf"完全一致。
+                        Maxs(maxAlpha, maxAlpha, FINITE_FLOOR, activeAlign);
                         PipeBarrier<PIPE_V>();
 
                         Sub(dstA, srcA, maxAlpha, activeAlign);
@@ -1122,8 +1127,8 @@ __aicore__ inline void CtcLossV2<TProb, TIdx>::ProcessSmallSUbDp()
                         Add(dstA, dstA, emitLogProb, activeAlign);
                         PipeBarrier<PIPE_V>();
 
-                        Select(dstA, notNegInfMask, dstA, negInf, SELMODE::VSEL_TENSOR_SCALAR_MODE, activeAlign);
-                        PipeBarrier<PIPE_V>();
+                        // R2: 原此处用 notNegInfMask 再 Select 一次；因上面的地板夹取已保证
+                        //     全 -inf 车道的结果为 -inf，此 Select 可安全删除（省 1 条/t）。
 
                         // [start, effEnd) 剪枝窗口掩码
                         // R1: 窗口左边界 [0,start) 是起始于 0 的连续区间，用区间 Duplicate 取代
