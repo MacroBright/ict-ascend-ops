@@ -234,3 +234,36 @@ SCALAR 占 **73.8%**，其中标量写 222+89 次合计 47.5%；向量计算仅 
 
 **5/5 全部改善（−33%~−66%），无一退化**。加上此前的 `t4_4x64` 2 核中性（13.70→13.28）
 与小形状 1 核不变，R1 在判分带上**没有回退面**，可以提交。
+
+### 4.5 ⚠️ mssanitizer 发现多核路径非法写（既有 bug，2026-12-09）
+
+用 bench 二进制直接过 mssanitizer（`opdev sanitize` 只跑官方 sample，覆盖不到多核路径）：
+
+```bash
+mssanitizer --tool=memcheck -- ./bench 0 <case_idx>    # 远端 /mnt/workspace/_mxbench/mml/
+```
+
+| case | 核数 | `ERROR: illegal write of size 32` 次数 |
+| :--- | :--- | ---: |
+| `s_4x6` | 1 | 0 |
+| `b2_2x256` | 2 | 0 |
+| `b16_16x128` | 16 | **48**（= 3 × 16） |
+| `m_64x64` | 32 | **96**（= 3 × 32） |
+| `b128_128x16` | 40 | 大量 |
+
+**特征**：次数严格随核数增长 → **每核 3 次 32B 越界写**，指向多核 workspace 槽位写入
+（`FinalizeMultiCoreMeanSum` 里 `CopyUbToGm1D<float>(wsPtr_ + blockIdx*wsCoreStride, lossFp32, 8)`）。
+≤2 核完全干净。
+
+**重要**：这不是 R1 引入的——把 `MIN_WORK_PER_CORE` 改回 16384（4 核）后 case 3 仍有 96 处。
+是**已提交版本就存在**的既有缺陷。
+
+**影响**：
+1. 违反 AGENTS.md 的「提交前 memcheck 必须 0 报错」红线（此前只跑官方 sample = 单核，从未覆盖到）；
+2. R1 把更多 shape 送上多核路径，**暴露面变大** → 在修好之前 **MML 包不应提交**；
+3. 也解释了此前 bench 加 golden 后 `case>=3` 在 `sync warmup` 报 `ACL 507057` 的现象——
+   不是 golden 写错，而是这处越界在多核下踩到别的内存。
+
+**修复方向**（下一轮）：核对 `GetUserWorkspace(workspace)` 的偏移与 `SetWorkspaceSize` 的
+`sysWsSize/userWsBytes` 是否一致——怀疑系统 workspace 字节数没算进总量，导致 user 区起始偏移后
+末尾 3 个 32B 槽超出分配。

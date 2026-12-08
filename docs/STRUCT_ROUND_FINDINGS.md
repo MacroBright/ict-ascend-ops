@@ -430,3 +430,20 @@ scripts/cannlab_power.sh status                                    # OPENING -> 
 
 > 建议：要么接受该残差直接提交（收益 33~66% 远大于风险），要么先补齐逐 shape 校验再提。
 > LN3 包不受此影响（它的 10+4 例矩阵本身就在 `opdev test` 覆盖的 same 路径上，且 memcheck 早已通过）。
+
+## 10. mssanitizer 覆盖盲区：`opdev sanitize` 只测单核（2026-12-09）
+
+`opdev sanitize <Op>` 跑的是官方 sample（单形状、单核），**永远覆盖不到多核路径**。
+直接对 bench 二进制跑 mssanitizer 才暴露出来：
+
+| 算子 | 多核 case | 结果 |
+| :--- | :--- | :--- |
+| `LayerNormV3` | case 7 (40 核) / case 12 (4 核) | ✅ 仅良性 WARN（debug_line / FFTS_BASE_ADDR） |
+| `MultilabelMarginLoss` | case 8 (16 核) / 3 (32 核) / 10 (40 核) | ❌ `illegal write of size 32`，次数 = 3 × 核数 |
+
+**结论**：LN3 包可以提交；**MML 包在修掉这处越界前不应提交**（违反 memcheck 红线）。
+
+**复现**：
+```bash
+mssanitizer --tool=memcheck -- ./bench 0 <case_idx>   # 远端 /mnt/workspace/_mxbench/<short>/bench
+```
