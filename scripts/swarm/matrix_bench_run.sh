@@ -85,17 +85,21 @@ for d in sorted(glob.glob(os.path.join(out, 'c*'))):
     if not v:
         rows.append({'idx': int(idx), 'error': 'empty'}); continue
     med = lambda a: sorted(a)[len(a) // 2]
-    rows.append({'idx': int(idx), 'cold10_us': round(med(v[:10]), 2),
+    # 2026-12-08 校准：官网 iterations=5，官方耗时 ≈ 前 5 次 launch 的均值
+    # 证据: PRelu R7 前5均值 7.04us vs 官方 7.30us（偏 3.6%）；其 steady(warm) 2.50us 偏 66%
+    first5 = sum(v[:5]) / min(5, len(v))
+    rows.append({'idx': int(idx), 'first5_us': round(first5, 2),
+                 'cold10_us': round(med(v[:10]), 2),
                  'warm10_us': round(med(v[-10:]), 2), 'min_us': round(min(v), 2),
                  'block': recs[0].get('Block Num'), 'launches': len(v)})
 rows.sort(key=lambda r: r['idx'])
 json.dump({'op': op, 'cases': rows}, open(os.path.join(out, 'matrix.json'), 'w', encoding='utf-8'),
           ensure_ascii=False, indent=1)
-print(f"{'idx':>3s} {'cold10':>8s} {'warm10':>8s} {'min':>7s} {'block':>5s}")
+print(f"{'idx':>3s} {'first5':>8s} {'cold10':>8s} {'warm10':>8s} {'min':>7s} {'block':>5s}   <- first5 = 官网可比口径")
 for r in rows:
     if 'error' in r:
         print(f"{r['idx']:>3d}  <{r['error']}>")
     else:
-        print(f"{r['idx']:>3d} {r['cold10_us']:>8.2f} {r['warm10_us']:>8.2f} {r['min_us']:>7.2f} {str(r['block']):>5s}")
+        print(f"{r['idx']:>3d} {r['first5_us']:>8.2f} {r['cold10_us']:>8.2f} {r['warm10_us']:>8.2f} {r['min_us']:>7.2f} {str(r['block']):>5s}")
 PY
 echo "[benchmatrix] 结果: ${OUT}/matrix.json"

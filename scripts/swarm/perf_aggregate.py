@@ -57,12 +57,15 @@ def parse_metrics(metrics_dir):
 
         # 同一 kernel 的多次 launch 常呈双峰（冷段 ~6.5us / 热段 ~2.5us）。
         # 取全量中位数会把两段混在一起，掩盖真实差异 -> 同时给 cold10 / warm10 / steady。
+        # 2026-12-08 校准：官网 iterations=5 -> 官方耗时 ≈ 前 5 次 launch 均值
+        # 证据: PRelu R7 前5均值 7.04us vs 官方 7.30us（3.6%）；steady 2.50us 偏 66%
+        first5 = sum(durs[:5]) / min(5, len(durs)) if durs else 0.0
         cold10 = _med(durs[:10])
         warm10 = _med(durs[-10:])
         # 2026-12-07 官网回采校准：官方 5 个展示用例耗时 ≈ 本地 cold10（误差 <10%），
         # 而本地 warm10 的 2.5us 平台在官网上从未出现（R7 提交实测）。
         # 故 primary 口径改用 cold10；warm10 仅作本地诊断。
-        steady = cold10 if len(durs) >= 10 else _med(durs)
+        steady = first5 if len(durs) >= 5 else _med(durs)
         # 代表行用于取 pipe 占比：取最接近 steady 的那一行
         best = min(rows, key=lambda r: abs(_f(r, "Task Duration(us)") - steady))
         rec = {
@@ -71,6 +74,7 @@ def parse_metrics(metrics_dir):
             "launches": len(rows),
             # duration_us = 与官网可比的判定口径（cold10）
             "duration_us": round(steady, 3),
+            "first5_us": round(first5, 3),
             "cold10_us": round(cold10, 3),
             "warm10_us": round(warm10, 3),
             "all_median_us": round(_med(durs), 3),
