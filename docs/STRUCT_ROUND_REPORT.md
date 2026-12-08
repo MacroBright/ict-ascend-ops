@@ -219,6 +219,9 @@ __aicore__ inline GM_ADDR GetUserWorkspace(GM_ADDR workspace) {
 | R0（原版） | 27.25 | 14.11 / 10.41 / 10.15 / 12.29 / 12.18 |
 | **R1+R2** | **28.15（+0.90）** | 12.80 / 10.04 / 9.69 / 11.59 / 11.51 |
 
+**后续又拿到一步**：R3 删除冗余的右边界掩码（`CompareScalar`+`Select`）→ 线上 **28.61（+0.46）**。
+CTC 三步累计 **27.25 → 28.61（+1.36）**，每 t 指令数 **22 → 17**（另实测内层屏障全删只值 1.1%，已回退）。
+
 改动：logsumexp 的「全 -inf 保护」从 `CompareScalar`+`Select`（再在末尾 `Select` 还原）
 改为一条 `Maxs(maxAlpha, maxAlpha, -3e38f)` 有限地板夹取 → **每时间步省 2 条向量指令（22→20）**，
 语义等价（`Sub(-inf-(-3e38))=-inf → Exp=0 → Ln(0)=-inf → 加回仍 -inf`），`log_alpha 0/170` PASS。
