@@ -300,3 +300,26 @@ mssanitizer --tool=memcheck -- ./bench 0 <case_idx>    # 远端 /mnt/workspace/_
 kernel 只用了 `SyncAll`（BATCH_MODE），是否需要完整 16MB 系统 workspace；
 若不需要，应改用更小的系统区或不用 `SyncAll`（改用各核写独立槽位 + 单核汇总的无屏障方案）。
 **在修好并让 `mssanitizer` 归零之前，本题不再做任何核数相关的调优。**
+
+### 4.7 多核失败根因进一步收窄：workspace 传不到 kernel（2026-12-09）
+
+**错误码定性**：`507057 = ACL_ERROR_RT_SUSPECT_REMOTE_ERROR`（CANN `rt_error_codes.h:147`）
+= 运行时把设备侧异常上报为「疑似远端错误」，即 **kernel 在 device 上异常退出**，不是超时、不是申请量不足。
+
+**两个排除实验**：
+
+| 实验 | 结果 | 结论 |
+| :--- | :--- | :--- |
+| workspace 申请量 `+8192B` 余量 | WSSIZE 更大（16785536），仍 `507057` | **不是申请量不足** |
+| 单核 case（WSSIZE=0） | 正常出结果 | 只有多核才碰 workspace |
+
+**关键证据**：mssanitizer 报的非法写地址是 `0x1000000 + k*32`——`0x1000000` 恰好 = **16MB**
+= `GetLibApiWorkSpaceSize()` 的返回值。若 `workspace` 是真实分配地址（如 `0x1f...`），
+`GetUserWorkspace(workspace)` 应是 `0x1f1000000` 一类，而不是从 0 起算的 `0x1000000`。
+⇒ **kernel 收到的 `workspace` 是空指针**，`GetUserWorkspace` 只是把 16MB 偏移加到 0 上。
+
+**推断**：aclnn adapter 层没有把调用方传入的 workspace 透传给 kernel（或仅在特定条件下透传），
+于是多核路径写入 `0x1000000` 这个未映射地址 → 设备异常 → `507057`。
+
+**下一步**：读 adapter 侧生成代码（`build/op_kernel` 或 aclnn 包装），确认 workspace 透传条件；
+这是唯一还挡在本题多核收益前面的东西。**在 `mssanitizer` 归零 + 直调跑通之前不动本题。**

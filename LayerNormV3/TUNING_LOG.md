@@ -270,3 +270,23 @@ R1 可以提交。
 - 未再往上试（4096/8192）：内维 8192 时单行缓冲已超 UB，Route 1 因 `chosenBufNum=0` 不会被选中，
   提高阈值等于无效。
 - 决策：**KEEP**。
+
+### 4.7 为什么 LN3 提高核数是安全的（与 MML 的多核陷阱对照，2026-12-09）
+
+MML 的多核路径被发现「workspace 传不到 kernel」导致 `507057` 设备异常（见
+`MultilabelMarginLoss/TUNING_LOG.md` 4.5~4.7）。核查 LN3 是否有同类暴露：
+
+| 路由 | user workspace | 是否被 R1/R3 改变核数 |
+| :--- | :--- | :--- |
+| `ROUTE_SINGLE_ROW_FULL`（Route 0） | 0（`SetWorkspaceSize(0U, …)`） | **是** |
+| `ROUTE_MULTI_ROW_BATCH`（Route 1） | 0 | **是** |
+| `ROUTE_LARGE_INNER_CHUNK`（Route 2） | 0 | 否（`numGroups` 限制） |
+| `ROUTE_CROSS_CORE_REDUCE`（Route 3） | `outerSize*groupCores*32` | **否**（门限 `totalBytes>=1.25MB` 未动，R2 已回退） |
+
+**结论**：R1/R3 只提高「不用 user workspace 的两条路由」的核数，
+完全没碰需要 workspace 的 Route 3 → **不会触发 MML 那类 bug**。
+
+**实测佐证**（直调，非 msprof）：
+- `many_4096x8`（40 核）：`avg_us=54.27` **`check=PASS bad=0 maxrel=9.6e-07`**
+- `b128_128x16`（4 核）：`avg_us=19.37` **`check=PASS bad=0 maxrel=1.1e-06`**
+- `mssanitizer --tool=memcheck`：无非法访问（仅 debug_line / FFTS_BASE_ADDR 良性警告）
