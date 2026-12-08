@@ -24,6 +24,11 @@
 
 ## 三、 当前瓶颈诊断与待尝试方向（Backlog）
 
+> **状态：已结题（2026-12-08）** —— 在「官网 iterations=5 + 当前虚拟化实例」口径下判定为已达可测瓶颈。
+> 完整证据链、已证伪路线与残差清单见 [../docs/CLOSURE_6OPS.md](../docs/CLOSURE_6OPS.md)。
+> 下面的内容保留为历史记录，不再继续投入。
+
+
 **📊 形状代理矩阵基线（2026-12-08，kernel-only cold10，`bench_ssg`）**
 
 | idx | case | shape | 元素 | cold10 | block |
