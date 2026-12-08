@@ -383,6 +383,12 @@ static ge::graphStatus MultilabelMarginLossTilingFunc(gert::TilingContext* conte
         tiling->reduceTmpBytes = ComputeReduceTmpBytes(cFactor);
     }
 
+    // R5: mean/sum 的跨核归约——FP32 用原子累加（不使用 workspace）；
+    //     2 字节 dtype（fp16/bf16）原子累加精度不足，退回单核，
+    //     避免走「GetUserWorkspace 依赖未绑定 KFC 基址」的损坏路径。
+    if (reductionMode != RED_NONE && xElemBytes == 2ULL) {
+        usedCores = 1ULL;
+    }
     tiling->usedCoreNum = static_cast<uint32_t>(usedCores);
     tiling->basePerCore = static_cast<uint32_t>(basePerCore);
     tiling->pivot = static_cast<uint32_t>(pivot);

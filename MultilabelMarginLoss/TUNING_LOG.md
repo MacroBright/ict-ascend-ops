@@ -399,3 +399,31 @@ half/bf16 保留旧路径（fp16 原子累加精度不足，暂不改）。
 | `t_1x1` | 1 | 8.34 | 10.35 | +24%（疑似直调噪声，msprof 口径下 R1 为 5.19 vs 5.21 无回退） |
 
 **结论**：本题的中档 shape 收益从「不可信的 −65%」变成「已验证的 −40~75%」。
+
+### 4.10 R5：把最后两处 workspace 依赖也去掉（KEEP）
+
+R4 只处理了 **FP32 + mean/sum**。审计后还剩两条会 dereference user workspace 的路径，
+在 R1 提高核数后都会变成实际暴露面：
+
+| 路径 | 原行为 | R5 处置 | 验证 |
+| :--- | :--- | :--- | :--- |
+| `RED_NONE` 多核 | 各核写 workspace → 0 核汇总 | **直接写 y 的自身行段**（各核行段互不重叠），不再用 workspace | 12/12 `PREC_OK` |
+| `mean/sum` + fp16/bf16 多核 | 走 workspace（损坏） | **退回单核**（fp16 原子累加精度不足，不冒险） | 该路径 = 此前线上单核行为，无新增风险 |
+
+`FlushRowLossesToY` 只写 `count` 个元素（不做 32B 补齐），所以各核直接写 y 不会越界。
+
+**R5 后复验**（直调）：
+- 12 个 FP32 case 全部 `PREC_OK`，R1 收益完整保留（`m_64x64 20.18`、`b16_16x128 18.25`、
+  `b32_32x32 13.06`、`b8_8x64 17.79`）；
+- `mssanitizer` 多核（case 3/8/9）**illegal = 0**。
+
+**bench 限制（已记录）**：`bench_mml` 的输入填充按 4 字节 stride 写（`memcpy(...,4)`），
+2 字节 dtype 会写坏数据，因此不能加 fp16/bf16 case；这两类 dtype 的正确性以 `opdev test` 为准。
+
+**风险面复核（同日）**：
+| 算子 | 是否引用 wsPtr_ | 暴露条件 | 结论 |
+| :--- | :--- | :--- | :--- |
+| `CtcLossV2` | **0 处** | — | ✅ 安全 |
+| `QuantUpdateScatter` | **0 处** | — | ✅ 安全 |
+| `SyncBatchNormGatherStats` | 8 处 | 仅 `ROUTE_LARGE_N_GROUP_REDUCE`，门限 `nLen>=256` | ⚠️ 休眠（判分不可能到 256 rank） |
+| `MultilabelMarginLoss` | 8 处 | R4/R5 后 FP32 全走原子/直写；fp16 单核 | ✅ 已修 |

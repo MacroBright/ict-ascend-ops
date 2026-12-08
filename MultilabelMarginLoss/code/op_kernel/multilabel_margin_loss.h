@@ -842,13 +842,7 @@ __aicore__ inline void MultilabelMarginLoss<T, TargetT>::ProcessRows(bool isFull
             lossFp32.SetValue(batchCount, rowSum / cFloat);
             ++batchCount;
             if (batchCount == ubFactor) {
-                if (isMultiCore) {
-                    FlushRowLossesToWs(
-                        wsPtr_ + static_cast<uint64_t>(blockIdx_) * tiling_->wsCoreStride + batchStartOff,
-                        batchCount);
-                } else {
-                    FlushRowLossesToY(yPtr_ + static_cast<uint64_t>(startRow + batchStartOff), batchCount);
-                }
+                FlushRowLossesToY(yPtr_ + static_cast<uint64_t>(startRow + batchStartOff), batchCount);
                 batchStartOff += batchCount;
                 batchCount = 0U;
             }
@@ -865,16 +859,7 @@ __aicore__ inline void MultilabelMarginLoss<T, TargetT>::ProcessRows(bool isFull
 
     if (isNone) {
         if (batchCount > 0U) {
-            if (isMultiCore) {
-                FlushRowLossesToWs(
-                    wsPtr_ + static_cast<uint64_t>(blockIdx_) * tiling_->wsCoreStride + batchStartOff,
-                    batchCount);
-            } else {
-                FlushRowLossesToY(yPtr_ + static_cast<uint64_t>(startRow + batchStartOff), batchCount);
-            }
-        }
-        if (isMultiCore) {
-            FinalizeMultiCoreNone();
+            FlushRowLossesToY(yPtr_ + static_cast<uint64_t>(startRow + batchStartOff), batchCount);
         }
     } else {
         const float coreOut = ScaleCoreSum(coreSum);
