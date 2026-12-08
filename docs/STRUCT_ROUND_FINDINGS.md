@@ -391,3 +391,42 @@ scripts/cannlab_power.sh status                                    # OPENING -> 
 # 再用 ssh 探活，不要只看接口
 ```
 关实例后至少等 60~90s 再启动。
+
+## 9. ⚠️ 验证盲区与未闭合项（2026-12-09）
+
+### 9.1 发现：`bench_mml` 只测时、不校验精度
+
+`matrix_bench_run.sh` 只抓 `op_task` 耗时，而 `bench_mml.cpp` 自身也**没有金标准**（文件头写明
+"仅测时，不做 golden 校验"）。因此 §2.7 / §7 里那张「MML 判分带 5/5 形状 −33~66%」的表
+**只证明「不慢」，没有证明「对」**。
+
+### 9.2 尝试补 golden 失败（已回退，原因未定）
+
+给 `bench_mml` 加了 double 金标准（`Σ_u cnt_u·Σ_{j∉T} relu(1-x_u+x_j)/C`）后：
+- case 0/1/2 **PREC_OK**（且 `rel≈1e-10`，证明金标准本身写对了）；
+- case 3 及以上**全部**在 `sync warmup` 报 `ACL error 507057`。
+
+关键对照实验：
+| 配置 | case 3 |
+| :--- | :--- |
+| 带 golden 的 bench | ❌ 507057 |
+| 原始 bench（仅测时） | ✅ 83.12us / 4 核 |
+
+且该失败与核数策略无关（`MIN_WORK_PER_CORE` 取 2048 或 16384 都失败），说明**不是 R1 引入的**，
+而是 golden 代码或 bench 侧的问题。原因未查明，已把带 golden 的版本存进 `git stash`
+（`stash@{0}`，+52 行），后续可用最小复现继续查。
+
+### 9.3 替代验证：内存安全门禁已过
+
+- `opdev test`：PASS（example shape）
+- `opdev sanitize`（mssanitizer memcheck）：**无 error**，仅两条良性警告
+  （`debug_line` 缺失、`FFTS_BASE_ADDR` 未复位——多标量 kernel 的已知现象）
+
+### 9.4 结论与残余风险
+
+`MML R1` 的改动是**纯 tiling 策略**（只把更多 shape 送上原本就存在的多核路径），
+不是新的 kernel 代码路径；加上 memcheck 干净，风险等级为「中低」。
+但**逐 shape 的数值正确性尚未验证**，严格来说 MML 包在提交前还缺这一环。
+
+> 建议：要么接受该残差直接提交（收益 33~66% 远大于风险），要么先补齐逐 shape 校验再提。
+> LN3 包不受此影响（它的 10+4 例矩阵本身就在 `opdev test` 覆盖的 same 路径上，且 memcheck 早已通过）。
