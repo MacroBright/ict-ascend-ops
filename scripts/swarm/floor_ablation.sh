@@ -127,6 +127,18 @@ for i in sorted(set(V2) & set(V1) & set(V0)):
                  "init_us": round(f1 - f0, 2), "body_us": round(f2 - f1, 2),
                  "body_share": (round((f2 - f1) / f2 * 100, 1) if f2 else 0),
                  "block": V2[i].get("block")})
+# 合并历史 case 行（同一算子的不同 case 分多次跑时不要互相覆盖）
+prev_path = os.path.join(out, "ablation.json")
+prev = []
+if os.path.isfile(prev_path):
+    try:
+        prev = json.load(open(prev_path, encoding="utf-8")).get("rows", [])
+    except Exception:
+        prev = []
+keep = {r["idx"]: r for r in prev if "idx" in r}
+for r in rows:
+    keep[r["idx"]] = r
+rows = [keep[k] for k in sorted(keep)]
 res = {"op": op, "rows": rows}
 json.dump(res, open(os.path.join(out, "ablation.json"), "w", encoding="utf-8"),
           ensure_ascii=False, indent=1)
