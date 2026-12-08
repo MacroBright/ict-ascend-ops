@@ -427,3 +427,34 @@ R4 只处理了 **FP32 + mean/sum**。审计后还剩两条会 dereference user 
 | `QuantUpdateScatter` | **0 处** | — | ✅ 安全 |
 | `SyncBatchNormGatherStats` | 8 处 | 仅 `ROUTE_LARGE_N_GROUP_REDUCE`，门限 `nLen>=256` | ⚠️ 休眠（判分不可能到 256 rank） |
 | `MultilabelMarginLoss` | 8 处 | R4/R5 后 FP32 全走原子/直写；fp16 单核 | ✅ 已修 |
+
+### 4.11 R5 收敛：只保留「已验证且不改结果」的部分（2026-12-09）
+
+过程记录（避免后人重走）：
+
+1. 给 `bench_mml` 补了 2 字节 dtype 支持后，fp16/bf16 的 mean 用例报 `PREC_FAIL`，且 `y=0.000000`
+   （`is_target` 正确，说明 int32 部分没问题，问题在标量输出）。
+2. **先怀疑并修掉了自己的一个真 bug**：R5 最初的 `usedCores=1` 覆盖写在 `basePerCore/pivot`
+   计算**之后**，会导致行划分与核数不一致（有行段没人处理）。已把覆盖移到划分之前。
+   修完后 fp32 全部恢复 `PREC_OK`，但 **fp16/bf16 的 y 仍是 0** ⇒ 与该 bug 无关。
+3. 追到 `dtype→tilingKey` 映射（fp16→MODE_1 / bf16→MODE_2）确认无误，`eb` 推导也正确
+   ⇒ 不是 bench 喂数问题，而是**fp16/bf16 单核 mean 路径本身的行为我们无法在本地判定**。
+
+**处置（保守）**：撤掉 fp16/bf16 的「强制单核」gate，恢复成与线上版本完全一致的行为。
+理由：这条路径在法官机上是 AC 的，而本地既无法跑多核（workspace 必崩）也无法确认单核结果，
+**改一个无法验证的路径比不改更危险**。
+
+**最终保留（R5 有效部分）**：
+- `RED_NONE` 多核改为各核**直接写 y 的自身行段**（不再经 workspace）——已验证 10/10 `PREC_OK`；
+- FP32 `mean/sum` 原子归约（R4）——已验证。
+
+**最终验证（直调 + 金标准）**：`t_1x1 / s_4x6 / n_1x16 / m_64x64 / t4_4x64 / b8_8x64 /
+b16_16x128 / b32_32x32 / b128_128x16 / b2_2x256` 全部 **PREC_OK**。
+
+**遗留（已知、未解）**：fp16/bf16 的 mean/sum 多核依赖 user workspace，本容器必崩；
+单核结果异常（y=0）。**这两条都需要在能正常绑定 KFC workspace 的环境里复核**，
+在此之前不要动它们。
+
+> 方法教训：`bench_mml` 原先没有 2 字节 dtype 支持（`memcpy(...,4)` 写坏数据），
+> 这是"工具骗人"的第三次实例（前两次：golden 被越界写坑、msprof 掩盖设备异常）。
+> **新增 dtype 覆盖时，先验证 bench 自己能喂对数据。**
