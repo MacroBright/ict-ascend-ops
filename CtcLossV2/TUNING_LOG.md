@@ -120,3 +120,42 @@ Add(dstA, dstA, la2, ...);        PipeBarrier<PIPE_V>();
 1. 按 route 拆 tilingKey / 抽小 kernel，降低单 kernel 代码体积（对标 ConcatD 的双 tilingKey 做法）；
 2. 或针对 SMALL_S 单 batch 场景写一条"专用单趟"kernel（无循环、无路由分支）；
 3. 在此之前不要再做局部 barrier/标量/Gather 的微调——本表已证伪。
+
+---
+
+## 四、结构重构轮 R-STRUCT（2026-12-09）
+
+先用 `scripts/swarm/floor_ablation.sh` 把 V2 拆成三段（first5 口径）：
+
+| case | 纯 launch | +Init | 全量 | Init | 主体 | 主体占比 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `t_10x1x5_s8` | 2.92 | 4.10 | **14.58** | 1.18 | 10.48 | 71.9% |
+| `m_50x4x20_s16` | 2.82 | 3.90 | **114.33** | 1.08 | 110.43 | 96.6% |
+
+**成本结构定量**（这一节比结论更重要，避免后续再猜）：
+
+| 测点 | 结果 | 含义 |
+| :--- | :--- | :--- |
+| 跳过逐 t 的 `WriteAlphaRowToGm`（仅测时，精度必然 WA） | `14.58→14.24`、`114.33→111.36` | alpha 写回**只占 2.4~2.6%**，不是瓶颈 |
+| 每 DP 格成本 | 小 case 62ns / 16KB case 16.7ns | 16.7ns ≈ 33 周期 / 33 个状态 → **指令发射受支配** |
+| 每 t 指令数 | 22 条向量指令（3 Exp + 1 Ln + 3 Gather 是贵的那 7 条） | 便宜的 Compare/Select 只值 ~1.2%/条 |
+
+### R1：窗口左边界用区间 Duplicate 取代 Compare+Select（**KEEP**）
+
+`ProcessSmallSUbDp` 的 `[start, effEnd)` 剪枝掩码原是 `2×CompareScalar(idxVec)+2×Select`。
+左边界 `[0,start)` 是起始于 0 的连续区间，可等价换成一条区间 `Duplicate`。
+
+- **实测**：`t_10x1x5_s8` `14.58→14.23（−2.4%）`；`m_50x4x20_s16` `114.33→105.79（−7.5%）`；
+  `opdev test` PASS（`neg_log_likelihood 0/1`、`log_alpha 0/170`）。
+- **右边界没动，且必须不动**：`effEnd` 不是 32B 对齐，`Duplicate(dstA[effEnd], …)` 会让
+  `Duplicate` 的起始地址非对齐 → kernel 异常 `ACL error 507035`（已实测踩到）。
+- 决策：**本地 KEEP，未提交**（−2.4% 在官网 ±1.8 分噪声内，与其它题合并提交）。
+
+### 已证伪/已定界（本轮新增）
+
+- `[DEAD-END-03] 逐 t alpha 写回是瓶颈` —— 假设"T 次小 GM 写吃掉大头，应合并成一次突发搬运"。
+  实测把写回整个删掉只快 2.4~2.6%，**该假设不成立**，不要为此重写 output 搬运。
+- `[DEAD-END-04] 靠删便宜指令换大幅提速` —— Compare/Select/Duplicate 这类每条只值 ~1.2%，
+  22 条里能安全删的合计 ≤4 条；真正的成本在 3×Exp + Ln + 3×Gather 这 7 条贵指令上，
+  而它们由 logsumexp 语义决定，删不掉。
+- **结论修正**：本题"主体占 72%"≠"72% 可优化"。按指令发射成本算，当前算法下的可压缩空间约 **5%**。

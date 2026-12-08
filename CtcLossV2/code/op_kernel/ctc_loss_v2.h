@@ -1126,10 +1126,20 @@ __aicore__ inline void CtcLossV2<TProb, TIdx>::ProcessSmallSUbDp()
                         PipeBarrier<PIPE_V>();
 
                         // [start, effEnd) 剪枝窗口掩码
-                        CompareScalar(winStartMask, idxVec, static_cast<float>(start), CMPMODE::GE, activeAlign);
+                        // R1: 窗口左边界 [0,start) 是起始于 0 的连续区间，用区间 Duplicate 取代
+                        //     "CompareScalar(idxVec) + Select"（省 2 条/t）。右边界保留原掩码：
+                        //     其起点 effEnd 不是 32B 对齐，Duplicate 会触发 kernel 异常（实测 507035）。
+                        {
+                            int64_t st = (start < 0) ? 0 : start;
+                            if (st > static_cast<int64_t>(activeAlign)) {
+                                st = static_cast<int64_t>(activeAlign);
+                            }
+                            if (st > 0) {
+                                Duplicate(dstA, negInf, static_cast<uint32_t>(st));
+                                PipeBarrier<PIPE_V>();
+                            }
+                        }
                         CompareScalar(winEndMask, idxVec, static_cast<float>(effEnd), CMPMODE::LT, activeAlign);
-                        PipeBarrier<PIPE_V>();
-                        Select(dstA, winStartMask, dstA, negInf, SELMODE::VSEL_TENSOR_SCALAR_MODE, activeAlign);
                         PipeBarrier<PIPE_V>();
                         Select(dstA, winEndMask, dstA, negInf, SELMODE::VSEL_TENSOR_SCALAR_MODE, activeAlign);
                         PipeBarrier<PIPE_V>();
