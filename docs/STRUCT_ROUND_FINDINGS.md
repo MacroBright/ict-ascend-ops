@@ -148,7 +148,7 @@
 | `QuantUpdateScatter` | 16KB/核 | 拷贝+量化，字节为主 | ✅ 基本正确 | 45.56 |
 | `ConfusionTransposeD` | 16KB/核 | 转置，字节正比 | ✅ 正确 | 41.69 |
 | `PadV3Grad` | 16KB + **计算路 2KB** | 拷贝为主，已区分计算路 | ✅ 已修 | 40.22 |
-| `SyncBatchNormGatherStats` | 16KB/核 | 逐通道规约，**行正比** | ⚠️ 疑似缺核 | 39.08 |
+| `SyncBatchNormGatherStats` | 16KB/核 | 输入是 per-rank 统计量，规模 O(N×C)，**字节正比** | ✅ 正确（原判"缺核"已作废，见注） | 39.08 |
 | `StridedSliceGrad` | 16KB/核 | 拷贝为主（Init 固定） | ✅ 基本正确 | 38.22 |
 | `LayerNormV3` | 受 `rowAlign=8 行/组` 限制 | 逐行归一化，**行正比** | ⚠️ 缺核（32 行→仅 4 核） | 31.95 |
 | `MultilabelMarginLoss` | 16KB → **2048（已改）** | 逐行固定，**行正比** | ✅ 本轮已修 | 27.25 |
@@ -159,11 +159,47 @@
 计算型题目（行/步正比）被同一条规则系统性少开核，分数都在 27~39 区间。
 MML 已经验证了这条推论（`m_64x64` −64.8%）。
 
+> 更正（2026-12-09 复核）：`SyncBatchNormGatherStats` 的输入是 `total_sum`/`total_square_sum`
+> （每个 rank 每通道一个统计量），数据规模是 **O(N×C) 而非 O(N×C×H)**，`bytesPerChannel=(2nLen+4)*elem+8`
+> 就是真实数据量 → 字节门限对它**是正确的**。它分数低（39.08）来自每核固定成本，不是缺核。
+> 首轮审计把 bench 里的 `sample_count` 误读成了 H，已修正。
+
 **下一轮优先级**（按分数缺口 × 错配程度）：
 1. `CtcLossV2` 27.22 —— 只按 batch 分组，N=4 时 1 核。要放宽必须解决 `log_alpha` 跨核 32B 写冲突
    （可行解：各核写自身 workspace 的对齐区，再一遍 coalesce 到最终布局）。
 2. `LayerNormV3` 31.95 —— `mean/rstd` 每行 4B，32B 对齐迫使 8 行/组 → 32 行只有 4 核。
 3. `SyncBatchNormGatherStats` 39.08 —— 直接照 MML 的办法把 16KB 门限按「通道行数」重算。
+
+---
+
+## 2.9 第二笔「按行不按字节」的收益：LayerNormV3
+
+同一病根在 LN3 复现：`maxUsefulCores = totalBytes / 16384`，而成本是每行固定（~0.4us/行）。
+`MIN_BYTES_PER_CORE` 16384 → 2048：
+
+| case | 规模 | 改前 | 改后 | 核数 | Δ |
+| :--- | :--- | ---: | ---: | :--- | ---: |
+| **`many_4096x8`** | 128KB | **208.21** | **54.72** | **8→40** | **−73.7%** |
+| 其余 9 例 | — | — | — | 未变 | 噪声内（+9.3% ~ −2.7%） |
+
+影响面干净：只有「行数多到 `numGroups` 不再是瓶颈」的 shape 变化；受行数限制的
+（`32x64x128` 4 核、`d2_512x1024` 40 核、`d1_4096` / `wide_2x8192` 1 核）核数不变。
+
+### 由此暴露的第三个问题：跨核归约的门限把整个判分带排除了
+
+LN3 的 `ROUTE_CROSS_CORE_REDUCE` 触发条件是：
+
+```cpp
+largeEnoughForCrossCore = totalBytes >= coreNum * 32768;   // 40 * 32KB = 1.25 MB
+```
+
+**1.25MB 远高于判分带的 4~16KB**，所以单/双行宽 shape 永远只有 1 核：
+`d1_4096`（16KB）8.20us、`wide_2x8192`（64KB）15.97us，而榜首 LN3 TBest 是 3.69us。
+另有 `totalChunks >= 2` 的次级限制——`chunkCols` 按「填满 UB」取值，16KB 时只有 1 个 chunk，
+所以即使放宽字节门限也不会自动分核，必须同时把 `chunkCols` 按目标核数收缩。
+
+**这是下一轮最明确的候选**：判分带内的单行宽 shape 若能从 1 核扩到 8~16 核，
+按 `d1_4096` 8.20us 推算可到 ~2~3us（榜首水平）。
 
 ---
 

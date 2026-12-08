@@ -29,7 +29,7 @@ declare -A SHORT=(
 declare -A NCASE=(
   [LayerNormV3]=10 [StridedSliceGrad]=7 [SyncBatchNormGatherStats]=6
   [MultilabelMarginLoss]=6 [ConfusionTransposeD]=6 [QuantUpdateScatter]=5
-  [PReluGradUpdate]=13 [CtcLossV2]=6
+  [PReluGradUpdate]=13 [CtcLossV2]=8
 )
 S="${SHORT[$OP]:-}"
 [[ -n "$S" ]] || { echo "[ERR] 未知算子 $OP"; exit 2; }

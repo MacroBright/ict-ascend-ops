@@ -34,7 +34,13 @@ constexpr size_t ATTR_IDX_EPSILON = 2U;
 constexpr uint32_t WS_SYS_SIZE = 0U;
 constexpr uint64_t RESERVED_UB_BYTES = 16384ULL;    // 16 KB 编译器与栈安全余量
 constexpr uint64_t FIXED_AUX_BYTES = 8704ULL;       // reduceTmp(4096)+reduceOut(64)+mean/rstdFp32(2048)+mean/rstdQue(2048)+余量
-constexpr uint64_t MIN_BYTES_PER_CORE = 16384ULL;   // 16 KB 小 Shape 防空转粒度
+// R1（2026-12-09 结构重构轮）：16384 -> 2048。
+// 本 kernel 的成本是「每行固定」（4096x8 实测 ~0.4us/行，与 innerSize 几乎无关），
+// 而 maxUsefulCores = totalBytes/MIN_BYTES_PER_CORE 把它当带宽切：
+// 4096 行 x 8 只给 8 核（208.21us）、512 行 x 8（16KB，判分带）只给 1 核。
+// 降到 2048 后 4096x8 用满 40 核；受 numGroups 限制的 shape（32x64x128 / 512x1024 /
+// 单行 4096 / 2x8192）核数不变，无回归面。
+constexpr uint64_t MIN_BYTES_PER_CORE = 2048ULL;
 constexpr uint64_t MULTI_ROW_MAX_H_ALIGN = 512ULL;  // Route 1 最大对齐内维
 constexpr uint64_t SINGLE_ROW_MAX_H = 8192ULL;      // Route 0 最大内维上限（兼顾 ReduceSum 累加精度）
 constexpr uint32_t MAX_ROWS_PER_BATCH = 255U;       // 满足 <= 255 (WholeReduce/meanOutQue) 且 <= 4095 (DataCopyPad)
