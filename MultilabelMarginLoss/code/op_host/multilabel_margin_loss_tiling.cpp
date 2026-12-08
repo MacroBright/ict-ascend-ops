@@ -34,7 +34,7 @@ constexpr uint64_t FIXED_MISC_UB_BYTES = 1024ULL;  // scalarFetch/reduceOut/loss
 // （每行 ~35 条向量指令 + 6 次跨流水同步，与 C 基本无关），而不是带宽；按字节切核会让
 // 中档 shape 严重缺核——实测 64x64 只开 4 核、耗 83.28us（4 核 x 16 行/核）。
 // 降到 2048 后 64x64 开 32 核（2 行/核），极小 shape 仍受 totalRowGroups 与 coreNum 双重钳制。
-constexpr uint64_t MIN_WORK_PER_CORE = 2048ULL;
+constexpr uint64_t MIN_WORK_PER_CORE = 16384ULL;
 constexpr uint32_t DEFAULT_UB_FACTOR = 64U;        // 逐行损失批量写回/收集粒度 (16/8 对齐)
 constexpr uint32_t DEFAULT_LABEL_BLOCK = 16U;      // 正标签分块重归约粒度
 constexpr uint32_t MAX_TILED_C_FACTOR = 4096U;     // LargeCTiled 单段最大元素数 (64 对齐)

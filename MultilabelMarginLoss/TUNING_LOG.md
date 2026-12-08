@@ -267,3 +267,36 @@ mssanitizer --tool=memcheck -- ./bench 0 <case_idx>    # 远端 /mnt/workspace/_
 **修复方向**（下一轮）：核对 `GetUserWorkspace(workspace)` 的偏移与 `SetWorkspaceSize` 的
 `sysWsSize/userWsBytes` 是否一致——怀疑系统 workspace 字节数没算进总量，导致 user 区起始偏移后
 末尾 3 个 32B 槽超出分配。
+
+### 4.6 ⛔ R1（按行切核）**必须回退**：多核在 aclnn 直调下根本跑不起来（2026-12-09）
+
+承接 4.5 的越界发现，继续追到根因：
+
+| case | 核数 | `WSSIZE`（GetWorkspaceSize 返回） | 直调 `./bench 0 <idx>` 结果 |
+| :--- | ---: | ---: | :--- |
+| `s_4x6` | 1 | 0 | ✅ `avg_us=13.8` 正常 |
+| `b2_2x256` | 2 | 0 | ✅ `avg_us=51.2` 正常 |
+| **`m_64x64`（基线 4 核）** | 4 | **16777344**（16MB+128） | ❌ `ACL error 507057 at sync warmup` |
+| **`b16_16x128`（R1 16 核）** | 16 | 16777280 | ❌ 同上 |
+
+**关键对照**：多核时 workspace 已正确申请（16MB 系统区 + user 区），但 kernel 里
+`wsPtr_ = GetUserWorkspace(workspace)` 落在 `0x1000000`（= 16MB 偏移），mssanitizer 报
+`illegal write of size 32` 于 `0x1000000 + k*32`，且**每一次直调都失败**。
+
+也就是说：**本题的多核路径在 aclnn 直调下是坏的**，与核数策略无关（基线 4 核同样失败）。
+
+#### 由此推翻的结论
+
+1. **本文 4.1~4.4 里所有 MML 多核加速数据全部作废**——`m_64x64 83.38→29.32`、判分带 5/5 −33~66%
+   都是在 **msprof 包裹下**测的；msprof 会掩盖这个失败，数字不可信。
+2. R1（`MIN_WORK_PER_CORE` 2048）**把更多 shape 推上多核路径 = 把隐藏用例推向失败**，
+   比收益更危险。**已回退到 16384**，与已提交版本保持一致。
+3. 已提交版本（27.25 AC）之所以没翻车，最可能是**判分 shape 全都只用到单核**，
+   这个 bug 一直休眠。
+
+#### 下一步（必须先修 bug，再谈调优）
+
+`GetLibApiWorkSpaceSize()` 返回 16MB，但 16MB 系统区在本 kernel 下的语义需要核实：
+kernel 只用了 `SyncAll`（BATCH_MODE），是否需要完整 16MB 系统 workspace；
+若不需要，应改用更小的系统区或不用 `SyncAll`（改用各核写独立槽位 + 单核汇总的无屏障方案）。
+**在修好并让 `mssanitizer` 归零之前，本题不再做任何核数相关的调优。**

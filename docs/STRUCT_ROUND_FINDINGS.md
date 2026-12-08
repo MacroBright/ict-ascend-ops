@@ -220,6 +220,42 @@ largeEnoughForCrossCore = totalBytes >= coreNum * 32768;   // 40 * 32KB = 1.25 M
 
 ---
 
+## 2.13 ⛔ 结论推翻：MML「按行切核」的收益全部作废（2026-12-09）
+
+| 项 | 之前认为 | 实际 |
+| :--- | :--- | :--- |
+| `m_64x64` | 83.38 → 29.32us（−64.8%） | **两组数字都不可信** |
+| 判分带 5/5 | −33~66% | **同样不可信** |
+| MML 多核路径 | 正常 | **aclnn 直调必然 `ACL 507057`**（基线 4 核也一样） |
+
+**根因**：多核时 workspace 已正确申请（16MB 系统区 + user 区），但 kernel 里
+`wsPtr_ = GetUserWorkspace(workspace)` 落在 `0x1000000`（16MB 偏移），
+mssanitizer 在 `0x1000000 + k*32` 报 `illegal write of size 32`，直调每次失败。
+
+**为什么以前没发现**：所有 MML 多核数字都是在 `msprof --application` 包裹下测的，
+msprof 掩盖了该失败并仍给出 duration；`opdev sanitize` 又只跑单核 sample。
+**两条测量路径都盲。**
+
+**处置**：R1 已回退（`MIN_WORK_PER_CORE` 回 16384，与线上版本一致）。
+已提交版本 27.25 仍 AC，最可能是判分 shape 全走单核、bug 一直休眠。
+
+**教训（写进纪律）**：
+> 任何改变**核数**的改动，验收必须包含**一次直调（不带 msprof）跑通 + mssanitizer 归零**，
+> 不能只看 msprof 的 duration。
+
+### 对照组：LN3 的多核是健康的
+
+同一次检查里 LN3 多核直调**成功且带精度自检**：
+
+| case | 核数 | 直调结果 |
+| :--- | ---: | :--- |
+| `many_4096x8` | 40 | ✅ `avg_us=54.27` `check=PASS bad=0 maxrel=9.6e-07` |
+| `b128_128x16` | 4 | ✅ `avg_us=19.37` `check=PASS bad=0 maxrel=1.1e-06` |
+
+⇒ LN3 包（R1+R3）结论**不受影响**，仍是当前唯一可提交的包。
+
+---
+
 ## 3. 逐题诊断（为什么可动部分这么大）
 
 ### `CtcLossV2` — 10.48us 主体 / 170 个 DP 格
