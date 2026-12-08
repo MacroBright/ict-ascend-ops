@@ -156,3 +156,43 @@ scripts/swarm/floor_ablation.sh MultilabelMarginLoss 1     # 约 4 分钟
 python3 scripts/swarm/ablation_report.py                   # 刷新 docs/STRUCT_BUDGET.md
 scripts/cannlab_power.sh stop --yes
 ```
+
+---
+
+## 7. 本轮完成情况与下一步（2026-12-09 01:30）
+
+### 已完成
+
+| 项 | 状态 |
+| :--- | :--- |
+| 安全基线 `struct-round-base` / 提交 `e8fa81d`（含 PadV3Grad 6084 行未提交冠军码） | ✅ |
+| 10 题本地 7 文件 vs `submit_bundle` 哈希比对 | ✅ 全部一致，可回滚 |
+| 三点消融仪器（3 个脚本）+ 8 道题实测 | ✅ |
+| 16KB 档补测（MML / CTC） | ✅ |
+| 结论与更正落盘（本文 + STRUCT_BUDGET + CLOSURE_6OPS 更正块） | ✅ |
+| **PRelu R8**（≤4KB 单核）实现 + `opdev test` PASS + 13 例矩阵前后对比 | ✅ 本地 KEEP |
+| 云端同步（`ict-ascend-ops` `7c0a632`） | ✅ |
+| 实例 | 已关（累计用卡约 1h40m） |
+
+### 为什么 PRelu R8 没有立即提交官网
+
+官方同码噪声 ±1.8 分，R8 的预测增益在 +0.5~+3 分之间（判分带小例 −9~15%，但只覆盖 ≤4KB 档），
+低于计划里「预测 ≥+5 才提交」的门槛。R7 当年 +1.2% 也是噪声级，说明单点小改在官网上分不出真假。
+**建议与 MML/CTC 的结构改动合并成一次提交**，那时预测增益才能超过噪声。
+
+### 下一步（按本文第 4 节队列）
+
+1. **CTC 只做减法**：目标把每时间步 22 条向量指令压到 ~14 条。落点：
+   `CTC/code/op_kernel/ctc_loss_v2.h` 的 `ProcessSmallSUbDp()` 内层（约 1075~1150 行）。
+   先做单变量：只改窗口掩码（2×`CompareScalar` + 2×`Select`），一次一变，`opdev test` + 16KB 档复测。
+2. **MML 多行合并**：按 `rowsBatch × cAlign64` 精确分配 `xTileBuf_`（H13 崩溃的根因），
+   再引入按行广播（`BroadCast<T,2,1>`，仓内 `ops-nn/quant_batch_matmul_v3` 有现成用法）。
+   per-row 固定成本 1.24~1.43us 是全部成本，摊薄后理论 −30~40%。
+3. **SSG Init 瘦身**（3.67us）：参数读取一次进 UB + 归一化向量化。
+4. LN3 / SyncBN 排在其后（可动占比低、预期 −5~20%）。
+
+### 提醒
+
+- 判分 5 个展示用例 `score=0` 不计分，别看展示用例调优。
+- 每次采集前 `device_gate.sh`；单路 `msprof`；失败立刻 `cannlab_power.sh stop --yes`。
+- 消融脚本会临时改 kernel 入口，**务必确认工作树干净再跑**（`git status`）。
