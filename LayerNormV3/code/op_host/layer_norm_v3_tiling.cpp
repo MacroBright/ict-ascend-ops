@@ -41,7 +41,7 @@ constexpr uint64_t FIXED_AUX_BYTES = 8704ULL;       // reduceTmp(4096)+reduceOut
 // 降到 2048 后 4096x8 用满 40 核；受 numGroups 限制的 shape（32x64x128 / 512x1024 /
 // 单行 4096 / 2x8192）核数不变，无回归面。
 constexpr uint64_t MIN_BYTES_PER_CORE = 2048ULL;
-constexpr uint64_t MULTI_ROW_MAX_H_ALIGN = 512ULL;  // Route 1 最大对齐内维
+constexpr uint64_t MULTI_ROW_MAX_H_ALIGN = 2048ULL;  // Route 1 最大对齐内维
 constexpr uint64_t SINGLE_ROW_MAX_H = 8192ULL;      // Route 0 最大内维上限（兼顾 ReduceSum 累加精度）
 constexpr uint32_t MAX_ROWS_PER_BATCH = 255U;       // 满足 <= 255 (WholeReduce/meanOutQue) 且 <= 4095 (DataCopyPad)
 constexpr uint32_t DEFAULT_MEAN_BATCH = 128U;       // Route 0 mean/rstd 攒批大小
