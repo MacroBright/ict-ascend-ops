@@ -376,3 +376,18 @@ scripts/cannlab_power.sh stop --yes
 
 **配额状态（2026-12-09 02:45）**：CANNLab 实例无法启动，疑似当日 15h 额度用尽，
 需等额度刷新或与队友协调。
+
+## 8. 运维教训（2026-12-09，三次踩到）
+
+**`cannlab_power.sh start` 在实例处于 `SHUTTING_DOWN` 时调用会「假成功」**：
+接口返回 `success:true / status:RUNNING`，但机器永远起不来（ssh 不可达，`expire_time` 每次往后滑）。
+表现为「配额耗尽」的假象。
+
+正确姿势：
+```bash
+scripts/cannlab_power.sh status | grep -o '"status": "[A-Z_]*"'   # 必须是 SHUTDOWN
+scripts/cannlab_power.sh start --yes
+scripts/cannlab_power.sh status                                    # OPENING -> PROCESSING -> RUNNING
+# 再用 ssh 探活，不要只看接口
+```
+关实例后至少等 60~90s 再启动。
