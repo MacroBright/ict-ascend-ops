@@ -82,7 +82,29 @@
       候选：① 把 `bias` 与 `cnt` 打包成一个 64 位槽位，用一次 `GetValue<uint64_t>` 取回再位拆；
       ② 用 `Gather` 一次性把所有 target 的 `xRow[l]` 取到 UB 向量，再按 u 读取（仍读但可在向量域广播）。
       预期 −15~−20%。
-- [ ] **H12（算法级，需评估精度风险）O(N·uCnt·C) → O(N·C)**：
+- [x] ~~H12 用 Gather 把 3 次标量读降到 1~2 次~~ → **速度快但结果错，已回退**
+
+  实现：循环前 `Gather(biasGather, xRow, posIdxU, 0U, uCnt)` + `Gather(cntGather, isTargetOut, posIdxU, 0U, uCnt)`，
+  循环内改读 `biasGather.GetValue(u)` / `cntGather.GetValue(u)`（`posIdx` 用 `ReinterpretCast<uint32_t>`，
+  因为 `Gather` 的索引张量必须是 `uint32_t` —— 这是第一次编译失败的原因）。
+
+  | case | 基线 | H12 | 变化 |
+  | :--- | ---: | ---: | ---: |
+  | `t_1x1` | 5.13 | 5.33 | +3.9% |
+  | `s_4x6`（官方量级） | 8.82 | 8.82 | **0%** |
+  | `n_1x16` | 6.87 | 6.90 | +0.4% |
+  | `m_64x64` | 83.48 | **72.22** | **−13.5%** |
+  | `w_16x1024` | 124.78 | **109.90** | **−11.9%** |
+  | `l_1024x128` | 252.82 | **214.60** | **−15.1%** |
+
+  **但 `opdev test` 精度失败：`Wrong Answer: y.bin, mismatched=1/1`。**
+  大 Shape 拿到 12~15% 是真实的，但小 Shape 完全没动（`s_4x6` 0%），且结果错误
+  → 说明 `Gather` 的偏移语义/同步有问题（`Gather(dst, src, offsets, srcBaseOffset, count)` 的
+  `offsets` 是元素还是字节、以及是否需要额外 `V_S` 屏障，需单独排查）。
+  **已回退。** 若要重做，先在 `s_4x6` 上把 `biasGather` 与 `1-xRow[l]` 逐元素对比验证，
+  再谈性能；且即使修好，对官方量级形状的收益是 0，优先级应下调。
+
+- [ ] **H12（旧）算法级，需评估精度风险**O(N·uCnt·C) → O(N·C)**：
       利用 `max(0, 1-x_l+x_j) = (1-x_l+x_j) · [x_j > x_l-1]`，
       对每行先按 x 排序/分桶 + 前缀和，使每个目标 O(1) 查询。
       但 `reference.py` 用 float64 累加、kernel 用 Kahan FP32，**换序可能冲 1e-4**，必须先做数值等价性验证。
