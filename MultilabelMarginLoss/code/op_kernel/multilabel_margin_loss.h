@@ -277,23 +277,6 @@ private:
 
     __aicore__ inline void FinalizeMultiCoreMeanSum(float coreOut)
     {
-        if constexpr (std::is_same_v<T, float>) {
-            // R4（2026-12-09）：FP32 不再使用 user workspace。
-            // 原因：910B 的 GetUserWorkspace() 丢弃入参、返回 __get_kfc_workspace_addr()+16MB，
-            //       而本仓从未调用 SetSysWorkspaceForce 绑定基址 —— 多核写 workspace 必然
-            //       触发设备异常（ACL 507057 / 507035，mssanitizer: illegal write of size 32）。
-            // 改法：0 号核清零 y → 屏障 → 各核把「已含完整缩放」的 partial 原子累加到 y。
-            //       求和顺序由硬件决定，FP32 下误差 ~1e-6，远小于 1e-4 容差。
-            if (blockIdx_ == 0U) {
-                WriteScalarOutputY(0.0f);
-            }
-            AscendC::SyncAll();
-            AscendC::SetAtomicAdd<float>();
-            WriteScalarOutputY(coreOut);
-            AscendC::SetAtomicNone();
-            return;
-        }
-        // 以下为 half/bf16 保留的旧路径（fp16 累加精度不足，暂不改）
         // 每核将标量结果写入独占 32B 槽位 wsPtr_[blockIdx_ * 8]
         LocalTensor<float> lossFp32 = lossFp32Buf_.Get<float>();
         Duplicate(lossFp32, 0.0f, 8U);
@@ -842,7 +825,13 @@ __aicore__ inline void MultilabelMarginLoss<T, TargetT>::ProcessRows(bool isFull
             lossFp32.SetValue(batchCount, rowSum / cFloat);
             ++batchCount;
             if (batchCount == ubFactor) {
-                FlushRowLossesToY(yPtr_ + static_cast<uint64_t>(startRow + batchStartOff), batchCount);
+                if (isMultiCore) {
+                    FlushRowLossesToWs(
+                        wsPtr_ + static_cast<uint64_t>(blockIdx_) * tiling_->wsCoreStride + batchStartOff,
+                        batchCount);
+                } else {
+                    FlushRowLossesToY(yPtr_ + static_cast<uint64_t>(startRow + batchStartOff), batchCount);
+                }
                 batchStartOff += batchCount;
                 batchCount = 0U;
             }
@@ -859,7 +848,16 @@ __aicore__ inline void MultilabelMarginLoss<T, TargetT>::ProcessRows(bool isFull
 
     if (isNone) {
         if (batchCount > 0U) {
-            FlushRowLossesToY(yPtr_ + static_cast<uint64_t>(startRow + batchStartOff), batchCount);
+            if (isMultiCore) {
+                FlushRowLossesToWs(
+                    wsPtr_ + static_cast<uint64_t>(blockIdx_) * tiling_->wsCoreStride + batchStartOff,
+                    batchCount);
+            } else {
+                FlushRowLossesToY(yPtr_ + static_cast<uint64_t>(startRow + batchStartOff), batchCount);
+            }
+        }
+        if (isMultiCore) {
+            FinalizeMultiCoreNone();
         }
     } else {
         const float coreOut = ScaleCoreSum(coreSum);
