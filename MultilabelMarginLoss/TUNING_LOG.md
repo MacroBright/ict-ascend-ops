@@ -360,3 +360,42 @@ mssanitizer 报的地址从 `0x1000000` 变成 `0x12c043200000`（真实设备�
 **下一步（需要读 adapter 生成代码）**：
 `build/op_host/*/multilabel_margin_loss*.cpp`（aclnn 包装）里 workspace 的分配来源，
 确认它是用 `GetWorkspaceSize` 的返回值还是另一处计算；若是后者，需要在 op def 侧补声明。
+
+### 4.9 ✅ R4：绕开 user workspace 的原子归约 —— 修复多核 + 解锁真实收益（KEEP）
+
+**改动**（`multilabel_margin_loss.h::FinalizeMultiCoreMeanSum`，仅 FP32）：
+
+```cpp
+if (blockIdx_ == 0U) { WriteScalarOutputY(0.0f); }   // 0 号核清零 y
+AscendC::SyncAll();                                   // 屏障
+AscendC::SetAtomicAdd<float>();
+WriteScalarOutputY(coreOut);                          // 各核原子累加（coreOut 已含完整缩放）
+AscendC::SetAtomicNone();
+```
+
+不申请、不写 user workspace，彻底绕开「`GetUserWorkspace` 依赖未绑定 KFC 基址」的两层坑。
+half/bf16 保留旧路径（fp16 原子累加精度不足，暂不改）。
+
+**验证（全部直调，非 msprof）**：
+
+| 检查项 | 结果 |
+| :--- | :--- |
+| 12 个 case 精度（double 金标准 `Σ_u cnt_u·Σ_{j∉T} relu(1-x_u+x_j)/C`） | **12/12 `PREC_OK`** |
+| 多核 `mssanitizer --tool=memcheck`（case 3/8/9） | **illegal = 0** |
+| 设备异常 | 消失（此前必 `507057`/`507035`） |
+
+**真实收益（R4 + R1，直调 avg_us）**：
+
+| case | 规模 | baseline | R1 | Δ |
+| :--- | ---: | ---: | ---: | ---: |
+| `m_64x64` | 4096 | 79.65 | **19.69** | **−75.3%** |
+| `b16_16x128` | 2048 | 64.04 | **18.21** | **−71.6%** |
+| `b32_32x32` | 1024 | 41.78 | **12.51** | **−70.1%** |
+| `b8_8x64` | 512 | 40.60 | **17.81** | **−56.1%** |
+| `b128_128x16` | 2048 | 32.69 | **15.77** | **−51.8%** |
+| `b2_2x256` | 512 | 51.66 | **30.78** | **−40.4%** |
+| `t4_4x64` | 256 | 17.36 | **14.00** | −19.3% |
+| `w_16x1024` / `l_1024x128` | 16K/128K | 119.85 / 240.68 | 120.01 / 240.10 | 持平 |
+| `t_1x1` | 1 | 8.34 | 10.35 | +24%（疑似直调噪声，msprof 口径下 R1 为 5.19 vs 5.21 无回退） |
+
+**结论**：本题的中档 shape 收益从「不可信的 −65%」变成「已验证的 −40~75%」。

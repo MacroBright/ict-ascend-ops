@@ -256,7 +256,7 @@ msprof 掩盖了该失败并仍给出 duration；`opdev sanitize` 又只跑单�
 
 ---
 
-## 2.14 MML 多核根因：两层（2026-12-09）
+## 2.14 MML 多核根因：两层 —— **已修复**（2026-12-09）
 
 **第一层（已证实）**：910B 上 `GetUserWorkspace()` **丢弃入参**，返回
 `__get_kfc_workspace_addr() + RESERVED_WORKSPACE`，而 `RESERVED_WORKSPACE` 硬编码 **16MB**。
@@ -271,6 +271,31 @@ msprof 掩盖了该失败并仍给出 duration；`opdev sanitize` 又只跑单�
 **影响面（重要）**：凡是**真正 dereference user workspace** 的路由都可能踩同一个坑——
 `MML` 多核、`CTC` 的 `ROUTE_LARGE_S_GM_CHUNK`、`SyncBN` 的多 rank 路由。
 这几条此前都没被直调验证过（msprof 会掩盖）。**这是本轮最值得后续投入的一条线。**
+
+---
+
+## 2.15 ✅ MML 已修复：绕开 user workspace 的原子归约（2026-12-09）
+
+修复（仅 FP32，`FinalizeMultiCoreMeanSum`）：
+
+```cpp
+if (blockIdx_ == 0U) { WriteScalarOutputY(0.0f); }  // 0 号核清零 y
+AscendC::SyncAll();
+AscendC::SetAtomicAdd<float>();
+WriteScalarOutputY(coreOut);                        // 各核原子累加（coreOut 已含完整缩放）
+AscendC::SetAtomicNone();
+```
+
+不申请也不写 user workspace，彻底绕开「`GetUserWorkspace` 依赖未绑定 KFC 基址」的两层坑。
+
+**验证（全部直调，非 msprof）**：12/12 金标准 `PREC_OK`；多核 `mssanitizer illegal=0`；
+无设备异常。**真实收益（R4+R1）**：`m_64x64 −75.3%`、`b16_16x128 −71.6%`、
+`b32_32x32 −70.1%`、`b8_8x64 −56.1%`、`b128_128x16 −51.8%`、`b2_2x256 −40.4%`，大 shape 持平。
+
+⇒ 2.13 里「MML 不可提交」的结论**作废**：现在是可提交的，且收益经过金标准验证。
+
+> 方法论补充：`SetAtomicAdd` 引入求和顺序不确定（误差 ~1e-6，远小于 1e-4 容差）。
+> 若后续要追求逐比特可复现，需改用确定性归约（固定顺序 + 屏障），但会牺牲部分并行度。
 
 ---
 
