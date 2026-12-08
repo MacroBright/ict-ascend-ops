@@ -539,7 +539,16 @@ __aicore__ inline void StridedSliceGrad<T>::LoadParamsFromGmAndNormalize(
                     pDim[d] = 0;
                     isEmptySlice = true;
                 } else {
-                    pDim[d] = (e - b - 1) / stride + 1;
+                    // N1: 避免 int64 除法（AIV 标量 64 位除是慢路径，实 measurements 见 TUNING_LOG）。
+                    //     stride==1 是最常见的完整切片，直接用差值；其余在 32 位范围内走 32 位除。
+                    const int64_t num = e - b - 1;
+                    if (stride == 1) {
+                        pDim[d] = e - b;
+                    } else if (num <= 0x7FFFFFFFLL && stride <= 0x7FFFFFFFLL) {
+                        pDim[d] = static_cast<int64_t>(static_cast<int32_t>(num) / static_cast<int32_t>(stride)) + 1;
+                    } else {
+                        pDim[d] = num / stride + 1;
+                    }
                 }
             } else {
                 const int64_t step = -stride;
@@ -566,7 +575,15 @@ __aicore__ inline void StridedSliceGrad<T>::LoadParamsFromGmAndNormalize(
                     pDim[d] = 0;
                     isEmptySlice = true;
                 } else {
-                    pDim[d] = (b - e - 1) / step + 1;
+                    // N1: 同上，负向 stride 也不走 int64 除法
+                    const int64_t num = b - e - 1;
+                    if (step == 1) {
+                        pDim[d] = b - e;
+                    } else if (num <= 0x7FFFFFFFLL && step <= 0x7FFFFFFFLL) {
+                        pDim[d] = static_cast<int64_t>(static_cast<int32_t>(num) / static_cast<int32_t>(step)) + 1;
+                    } else {
+                        pDim[d] = num / step + 1;
+                    }
                 }
             }
             if (pDim[d] == 1) {

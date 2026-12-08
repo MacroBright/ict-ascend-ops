@@ -164,3 +164,45 @@ Top 指令全是标量**入栈/存栈**：
 - [ ] **H3 索引预计算下沉 Host**：begin/end/stride/mask 的地址计算搬到 `_tiling.cpp`，kernel 内只做直线搬运。
 - [ ] **H4 tilingKey 拆冷热路径**：32B 对齐纯 `DataCopy` 与非对齐 `DataCopyPad` 分离，压 `icache_miss`。
 - [ ] 每步先用 `./scripts/opdev sim StridedSliceGrad 0` 验证目标指令 cycles 下降，再上真机。
+
+---
+
+## 四、结构重构轮 R-STRUCT（2026-12-09）
+
+### 4.1 `Init()` 的 3.67us 被拆开（这是本轮主要产出）
+
+判分带 case（`s_official`，first5 口径），在「跳过 Process」的前提下再插一个「GM 读之后立即 return」的变体：
+
+| 段 | 实测 | 增量 | 占全量 |
+| :--- | ---: | ---: | ---: |
+| 纯 launch（入口即 return） | 2.87 | — | 33% |
+| + 3 次冷 GM 读 begin/end/strides + UB 分配 | 4.67 | **1.80** | 21% |
+| + 标量归一化 / 轴折叠 / 路由裁决 | 6.54 | **1.87** | 22% |
+| + `Process()` | 8.59 | 2.05 | 24% |
+
+**读法**：`Init` 里没有"重复计算"可省——`attempt` 循环在 `newAxisMask==0` 时第一遍就 `break`
+（判分路径正是如此，实测确认），所以那 1.87us 是**单遍**标量计算的真实成本，不是两遍。
+
+### 4.2 N1：消除归一化里的 int64 除法（**KEEP，收益仅 −2.0%**）
+
+原式 `pDim = (e-b-1)/stride + 1` 每维一次 **int64 除法**（AIV 标量慢路径）。改为：
+`stride==1` 直算 `e-b`；其余在 32 位范围内走 int32 除法；超出范围回落 int64。
+
+- **实测**：`s_official` `8.59 → 8.42（−2.0%）`；`y.bin mismatched=0/240` PASS。
+- **判断**：4 次除法 = 0.17us（≈85 cycles/次），**除法不是主因**；剩下 ~1.7us 是掩码/夹取/
+  `GetValue` 这类 UB 标量访问。继续抠这条线的 ROI 已很低。
+
+### 4.3 一个还没解决的结构疑问（留给下一轮）
+
+tiling 里存在 **host-const 快速路径**：`ReadConstIntArray()` 读到 shape/begin/end/strides 四个
+都是 host 常量时置 `hasHostParams=1`，kernel 直接跳过上面那 **3.67us（1.80+1.87）**。
+判分路径给的是 device 张量 → 走 `hasHostParams=0` 的兜底。
+
+榜首 SSG 只要 3.5~3.9us，**比我们「launch + 读参数」的 4.67us 还低**——这意味着他们要么 launch 更便宜，
+要么根本没付这 1.80us。值得确认判分侧这四个输入是否可能以 const/attr 形式下发（若可以，
+本题直接 −3.67us，是最大的一笔）。**这是本轮结束时的最大未决项。**
+
+### 4.4 本轮结论
+
+- SSG 的可回收空间不在"归一化算法"，而在**能否避开 device 侧参数读取**（1.80us，21%）。
+- 局部除法的微优化已到尽头（−2.0%）；不要再做掩码/夹取级别的改动。

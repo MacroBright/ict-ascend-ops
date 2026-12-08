@@ -96,6 +96,21 @@
 所以对 CTC 这类题，**当前算法下的可压缩空间约 5%**，不是 72%。
 往后每道题的「预期」列都必须按「贵指令条数」而不是「主体占比」来估。
 
+## 2.6 SSG 的 `Init` 二分归因（2026-12-09）
+
+对判分带 case 再插一个「GM 读之后立即 return」的变体，把 `Init` 切成两段：
+
+| 段 | 增量 | 占全量 | 性质 |
+| :--- | ---: | ---: | :--- |
+| 3 次冷 GM 读 `begin/end/strides` + UB 分配 | **1.80us** | 21% | 冷访问延迟，代码改不动 |
+| 标量归一化 + 轴折叠 + 路由裁决 | **1.87us** | 22% | 单遍标量计算（已确认无重复） |
+
+- 已证伪：`attempt` 循环重复计算（`newAxisMask==0` 时第一遍就 `break`）；int64 除法是主因
+  （4 次除法只值 0.17us，N1 实得 −2.0%）。
+- **最大未决**：tiling 有 `hasHostParams=1` 快速路径，命中时 kernel 整段跳过这 3.67us；
+  判分侧这四个输入若能以 const/attr 下发，本题直接 −3.67us（−43%）。榜首 3.5~3.9us
+  低于我们「launch+读参数」的 4.67us，这条线值得优先确认。
+
 ---
 
 ## 3. 逐题诊断（为什么可动部分这么大）
@@ -119,7 +134,7 @@
 **这是典型的「按向量宽付费，不按数据量付费」**。H13 曾尝试多行合并（把 R 行的 R×C 拼成一个向量），
 因 `xTileBuf_` 容量按 `ceil(N/usedCoreNum)*cAlign64` 低估 `myRows` 而崩溃——方向对，实现有 bug。
 
-### `StridedSliceGrad` — `Init()` 独占 3.67us
+### `StridedSliceGrad` — `Init()` 独占 3.67us（已二分归因，见 §2.6）
 
 `hasHostParams == 0` 时走 `LoadParamsFromGmAndNormalize`：从 device 读 `shape/begin/end/strides` 四个张量
 （四次冷 GM 访问）+ 归一化。冷 GM 约 0.45us/次，四次 ≈ 1.8us，余下 ~1.9us 是归一化与建表。
