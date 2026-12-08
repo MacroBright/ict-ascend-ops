@@ -323,3 +323,40 @@ kernel 只用了 `SyncAll`（BATCH_MODE），是否需要完整 16MB 系统 work
 
 **下一步**：读 adapter 侧生成代码（`build/op_kernel` 或 aclnn 包装），确认 workspace 透传条件；
 这是唯一还挡在本题多核收益前面的东西。**在 `mssanitizer` 归零 + 直调跑通之前不动本题。**
+
+### 4.8 根因定位到两层（2026-12-09，未修复）
+
+**第一层：KFC workspace 基址从未绑定**
+
+CANN 头文件 `dav_c220/kernel_operator_common_impl.h:57`（910B）里：
+
+```cpp
+__aicore__ inline GM_ADDR GetUserWorkspace(GM_ADDR workspace) {
+    (void)(workspace);                                  // 入参被丢弃！
+    return __get_kfc_workspace_addr() + RESERVED_WORKSPACE;   // 910B: RESERVED_WORKSPACE = 16MB
+}
+```
+
+`RESERVED_WORKSPACE` 在 `kernel_utils_constants.h:257` 是**硬编码 16MB**。基址只能靠
+`SetSysWorkspaceForce(workspace)`（内部 `__set_kfc_workspace_addr`）绑定，而
+**本仓库 10 个算子没有一个调用它** → 基址为 0 → user 区落在 `0x1000000`（未映射）。
+
+实测：在 MML kernel 入口加 `AscendC::SetSysWorkspaceForce(workspace);` 后，
+mssanitizer 报的地址从 `0x1000000` 变成 `0x12c043200000`（真实设备地址）——**绑定确实生效**。
+
+**第二层：申请到的 workspace 只有系统区 16MB，user 区没被兑现**
+
+绑定之后仍然失败（`507035 = ACL_ERROR_RT_VECTOR_CORE_EXCEPTION`），且：
+- 已确认 `GetWorkspaceSize` 返回 `16MB + userWsBytes`（打印实测：16777344 = 16MB+128）；
+- 再额外加 8192B 余量（16785536）后**仍然非法**。
+
+⇒ 说明运行时实际交给 kernel 的 workspace 只有系统区 16MB，`currentWorkspace[0]` 里我们加的
+`userWsBytes` 没有被兑现（怀疑：aclnn 侧 workspace 计算与 tiling 二次执行不一致，或
+`currentWorkspace[0]` 之外还需要在 op def/adapter 层声明）。
+
+**当前处置**：两处探针（`SetSysWorkspaceForce` 与 +8192）**都已回退**，
+本题代码与线上版本一致。**MML 多核在修好第二层之前一直不可用。**
+
+**下一步（需要读 adapter 生成代码）**：
+`build/op_host/*/multilabel_margin_loss*.cpp`（aclnn 包装）里 workspace 的分配来源，
+确认它是用 `GetWorkspaceSize` 的返回值还是另一处计算；若是后者，需要在 op def 侧补声明。

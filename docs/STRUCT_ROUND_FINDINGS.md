@@ -256,6 +256,24 @@ msprof 掩盖了该失败并仍给出 duration；`opdev sanitize` 又只跑单�
 
 ---
 
+## 2.14 MML 多核根因：两层（2026-12-09）
+
+**第一层（已证实）**：910B 上 `GetUserWorkspace()` **丢弃入参**，返回
+`__get_kfc_workspace_addr() + RESERVED_WORKSPACE`，而 `RESERVED_WORKSPACE` 硬编码 **16MB**。
+基址只能由 `SetSysWorkspaceForce()` 绑定，**本仓 10 个算子无一调用** → 基址 0 → user 区落在
+`0x1000000`（未映射）。加调用后地址变为真实地址 `0x12c043200000`，证明绑定生效。
+
+**第二层（待查）**：绑定后仍报 `507035 = VECTOR_CORE_EXCEPTION`，且
+`GetWorkspaceSize` 返回 `16MB+user`、再额外加 8KB 余量仍然非法
+⇒ 运行时实际只给到 16MB 系统区，我们加的 `userWsBytes` 没被兑现。
+下一步需读 aclnn 包装的 workspace 分配来源。
+
+**影响面（重要）**：凡是**真正 dereference user workspace** 的路由都可能踩同一个坑——
+`MML` 多核、`CTC` 的 `ROUTE_LARGE_S_GM_CHUNK`、`SyncBN` 的多 rank 路由。
+这几条此前都没被直调验证过（msprof 会掩盖）。**这是本轮最值得后续投入的一条线。**
+
+---
+
 ## 3. 逐题诊断（为什么可动部分这么大）
 
 ### `CtcLossV2` — 10.48us 主体 / 170 个 DP 格
