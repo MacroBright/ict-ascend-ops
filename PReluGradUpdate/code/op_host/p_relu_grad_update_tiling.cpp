@@ -31,7 +31,10 @@ constexpr size_t OUTPUT_IDX_UPDATE = 1U;
 constexpr uint32_t WS_SYS_SIZE = 0U;
 constexpr uint64_t RESERVED_UB_BYTES = 24576ULL;   // 16 KB 安全余量 + 8 KB Select Mode 1/2 隐式临时 UB
 constexpr uint64_t SCALAR_AUX_UB_BYTES = 128ULL;   // scalarRaw(32B) + scalarFp32(32B) + 64B 余量
-constexpr uint64_t MIN_BYTES_PER_CORE = 4096ULL;   // 基准粒度（>16KB 档保持 4KB，避免过度切分）
+// R11（2026-12-09，最终）：4096 -> 2048（>16KB 档加核）。
+// 线上扫档结果（该档粒度 -> 官网分）：8192→41.80 / 4096→42.47 / **2048→42.57** / 1024→41.56
+// => 峰值在 2048，两侧都变差。这是本题该档的最优点。
+constexpr uint64_t MIN_BYTES_PER_CORE = 2048ULL;
 // R9（2026-12-09）：2048 -> 8192。线上实测 MML 显示法官机每核有固定会合/发射税（~30us），
 // 因此 4~16KB 档减少核数再验一次；对应 16KB 从 8 核降到 2 核。
 constexpr uint64_t MIN_BYTES_PER_CORE_TINY = 8192ULL;

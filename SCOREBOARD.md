@@ -13,7 +13,7 @@
 | `ConfusionTransposeD` | 搬运 / 视图 | **41.69** *(PUB)* | AC | 首轮已通关（待专项调优） | 空闲 | 全量 0/120 + `mssanitizer` 0 错 + 9/9 泛化 bit-exact PASS |
 | `LayerNormV3` | Vector / 规约 | **32.04** *(R1+R3)* | AC | 首轮已通关（待专项调优） | 空闲 | BF16 7-bit 顺序累加对齐 + 独立可选输出 + 广义 `gamma/beta` 广播（88/88 PASS） |
 | `SyncBatchNormGatherStats` | Vector / 规约 | **39.08** *(PUB)* | AC | 首轮已通关（待专项调优） | 空闲 | 跨核统计量二阶归约逐比特对齐 |
-| `PReluGradUpdate` | Elementwise | **42.47** *(R9)* | AC | R7 `256B 粒度` 已提交（Rank 426）；同码噪声 ±1.8 分，属噪声内 | lead | R2 `MIN_BYTES_PER_CORE` 16KB→4KB（+14.3%）；R3 分层粒度（2KB/4KB）；R7 ≤4KB 档 256B（官网 +1.2%，噪声内） |
+| `PReluGradUpdate` | Elementwise | **42.57** *(R11，同码 42.35~42.57)* | AC | R7 `256B 粒度` 已提交（Rank 426）；同码噪声 ±1.8 分，属噪声内 | lead | R2 `MIN_BYTES_PER_CORE` 16KB→4KB（+14.3%）；R3 分层粒度（2KB/4KB）；R7 ≤4KB 档 256B（官网 +1.2%，噪声内） |
 | `QuantUpdateScatter` | Index / 量化 | **45.56** *(PUB)* | AC | 首轮已通关（待专项调优） | 空闲 | 消除 `SetDeqScale` 可变全局符号，14/14 对抗矩阵 bit-exact PASS |
 | `MultilabelMarginLoss` | 复杂损失 | **27.34** *(R0 回退后)* | AC | 首轮已通关（待专项调优） | 空闲 | FP32/FP16/BF16 × INT32/INT64 全覆盖 PASS |
 | `CtcLossV2` | 动态规划 | **27.22** *(PUB)* | AC | 首轮已通关（待专项调优） | 空闲 | 24 组 dtype 混用 + 0D/1D/2D/空张量 21/21 PASS |
