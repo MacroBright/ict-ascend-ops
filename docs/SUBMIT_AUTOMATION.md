@@ -151,3 +151,33 @@ GET /api/contests/<contestId>/my-submission-quota
 - 不打印、不落盘 Cookie；`ego_auth_flush` 只把登录态写入本地 profile。
 - 不把账号密码写进 prompt / 仓库 / 日志。
 - 提交只走 `registrar` 角色，且必须 lead 批准。
+## 5. 提交内容核对（本地 vs 官方，2026-12-08 新增能力）
+
+官方 API 会回传**已提交的完整源码**（`can_view_code: true` 时），因此可以逐文件核对「本地代码是否就是官网上跑的那份」，避免"以为没提交、其实早提交了"或反过来的误判。
+
+### 5.1 步骤
+
+1. 从排行榜取最新提交 id：
+   `GET /api/problems/<problemId>/ranking?q=三傻` → `rows[0].submission_id`
+2. 取提交详情：
+   `GET /api/submissions/<submissionId>` → `files[]`（含 `path` / `content`）
+3. 对 `op_host/*` 与 `op_kernel/*`（排除 `CMakeLists.txt`）在页面里算 SHA-256 前 16 位，与本地 `sha256sum` 比对。
+
+（注意：必须与页面同源调用；`about:blank` 下相对路径 fetch 会失败。三处 `filesLen=0` 的历史提交无法核对——平台未保存其内容。）
+
+### 5.2 2026-12-08 核对结果
+
+| 算子 | 官网分 | 一致 | 不同 | 结论 |
+| :--- | ---: | ---: | :--- | :--- |
+| `ConcatD` | 53.66 | 6/7 | `concat_d.cpp` | **仅差 3 行注释**，功能等价 → R4 已在线上 |
+| `CtcLossV2` | 27.22 | 7/7 | — | 一致 |
+| `MultilabelMarginLoss` | 27.25 | 7/7 | — | 一致 |
+| `PadV3Grad` | 40.22 | 7/7 | — | 一致（本地"未提交改动"其实早已上线） |
+| `PReluGradUpdate` | 41.97 | 7/7 | — | 一致（R7） |
+| `QuantUpdateScatter` | 45.56 | 7/7 | — | 一致 |
+| `SyncBatchNormGatherStats` | 39.08 | 7/7 | — | 一致 |
+| `ConfusionTransposeD` | 41.69 | — | — | 平台未保存提交内容，无法核对 |
+| `LayerNormV3` | 31.95 | — | — | 同上 |
+| `StridedSliceGrad` | 38.22 | — | — | 同上 |
+
+**重要结论：10 道题里没有"本地已改好但没提交"的积压。** 之前 `SCOREBOARD` 里"ConcatD R4 待提交冲榜"与"PadV3Grad 本地有未提交改动"两条记录都是**台账口径问题**，不是真的有待提交内容。

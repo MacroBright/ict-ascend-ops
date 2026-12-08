@@ -16,7 +16,7 @@
 | R1 | 2026-11 @Bright | `TBuf` + 显式 `HardEvent` Ping-Pong + 循环外预判对齐 | `d0_1d=3.68 us`、`-17.8%~-23.1%` vs 基线 | PASS / 0错 | 未单独提 | `KEEP` |
 | R2 | 2026-11 @Bright | Host Tiling 40 核负载均衡微调 | `8MB_d0=12.960 us`、`16MB_d1=18.560 us`（1.81 TB/s） | 23/23 PASS / 0错 | 未单独提 | `KEEP` |
 | R3 | 2026-11 @Bright | 修正 dtype 校验 + `ConcatDTilingData` 瘦身回 328B + `rows==1` 经典 `DataCopy` | `d0_large=2.720 us`；`8MB_d0=14.10~16.76 us`；`16MB_d1=20.08~21.26 us` | 23/23 PASS / 0错 | AC / **53.45** | `KEEP` |
-| R4 | 2026-11 @Bright | 双模式 `tilingKey` (`0`/`1`) 模板化 + 去 512B 栈清零/循环除法 + 真 1-ahead + `rowsPerBatch>=3/4` | `d0_1d=3.620 us`、`d0_large=2.480 us`（icache miss 0%）、`8MB_d0=14.64~16.86 us`（1,146 GB/s）、`16MB_d1=19.70~20.80 us`（**1,703 GB/s**） | 23/23 PASS / 0错（Case 0/6/21/22） | 待提交验证 | `KEEP` |
+| R4 | 2026-11 @Bright | 双模式 `tilingKey` (`0`/`1`) 模板化 + 去 512B 栈清零/循环除法 + 真 1-ahead + `rowsPerBatch>=3/4` | `d0_1d=3.620 us`、`d0_large=2.480 us`（icache miss 0%）、`8MB_d0=14.64~16.86 us`（1,146 GB/s）、`16MB_d1=19.70~20.80 us`（**1,703 GB/s**） | 23/23 PASS / 0错（Case 0/6/21/22） | AC / **`53.66`**（Rank 412，提交 2026-11-23 08:30Z，已用官方 API 逐文件哈希核对：本地 7 文件与该次提交仅 `concat_d.cpp` 差 3 行注释，功能等价） | `KEEP` |
 
 ---
 
@@ -41,5 +41,5 @@
 - **小张量 (`schMode=1`)**：实际 scalar 算术仅 `0.173 us`，主耗时在于 `DataCopyPad` 路径冷启动 `icache_miss_rate`（`13.8%~15.5%`）与单核启动下界。
 - **大张量 (`Case 21 / 22`)**：`Case 22` 已接近 HBM 硬件带宽极限（`mte2_ratio=68.7%`, `L2_hit=0.19%`）；`Case 21` 受限于冷态 40 核 HBM 读争用及 `colChunk=52448 B` 非 512B 对齐。
 - **后续候选方向**：
-  - [ ] 提交 R4 验证官网得分是否超过 `53.45`。
+  - [x] ~~提交 R4 验证官网得分是否超过 `53.45`~~ → 已于 2026-11-23 提交，**53.66**（较 R3 `53.45` +0.4%，在 ±1.8 噪声内）。
   - [ ] 探索 `Case 21` `AlignUp512` 块长对齐与 `Case 22` `rowsPerBatch=8` 整除权衡。
