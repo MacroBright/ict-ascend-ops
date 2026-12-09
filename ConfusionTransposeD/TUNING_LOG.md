@@ -167,6 +167,33 @@
     需额外 1 块 `innerElems` 大小的 uint32 偏移张量（常量斜坡 0..n-1，建一次复用），
     门控条件变为 `AlignUp32(totalBytes) + rows*ubPitchBytes + innerElems*4 <= singleTileBytes_`。
 
+- **`[DEAD-END-06]` H5：`Gather` 做 UB 内重排——偏移表是 O(元素) 标量活，收益被吃光**
+  - 尝试轮次：H5（2026-12-09，共 4 版：Level-0 mask 版 / 高阶 base 版 / 绝对偏移版 / 字节单位版）
+  - 4 个必须记住的 API 事实（都是踩坑换来的）：
+    1. **`Gather` 的 `srcOffset` 单位是「字节」不是元素**（PadV3Grad 里是 `(lf+outW+k)*sizeof(T)`）；
+    2. 5 参数重载 `Gather(dst, src, srcOffset, srcBaseOffset, count)` 内部按 64 元素/重复自动切分，
+       其 `mask` 走 **CALCOUNT 模式**（不是位掩码）；
+    3. 提前 `return` 必须消费函数开头那对 `SetFlag<MTE3_MTE2>`，否则**连跑 25 次累积 pending 后挂死**
+       （现象：单次精度测试 PASS，bench 连跑超时）；
+    4. `Muls` 不支持 `uint32_t`（只有 half/float/int16/int32），且**向量基址必须 32B 对齐**。
+  - 实现与实测（`opdev test` 精度全过、`check=PASS` 全过）：
+
+    | 用例 | R5 | H5(Gather) | Δ |
+    | :--- | ---: | ---: | ---: |
+    | `t_1111` | 4.14 | 4.19 | +0.05 |
+    | `s_2345`（120） | 6.61 | 6.22 | −0.39 |
+    | `m_16x32x8x8` | 9.70 | 9.40 | −0.30 |
+    | **`unaligned_3x5x7x9`（945）** | **7.79** | **13.10** | **+5.31（+68%）** |
+    | `d2_17x9` | 5.64 | 5.71 | +0.07 |
+
+  - 根因：**建偏移表是 O(输出元素数) 的标量 `SetValue`**。`unaligned` 要写 945 个 uint32
+    （实测 ~5~9us），把省下的 3.4us 全吃掉还倒亏。`s_2345` 只写 120 个才勉强净赚 0.39us。
+  - **结论（方法论级）**：FLOOR 4.30us 在这里**不可达**——
+    向量重排（`Muls`）受 32B 基址对齐禁止，`Gather` 又需要 O(N) 标量索引表。
+    要真正吃掉那 2.3~3.4us，必须让**索引表本身由向量指令生成**（例如整表一次 `Arange`/`Adds` 拼装），
+    或者把 inner 维补到 32B 再用 `DataCopy` 对齐块搬（代价是 padding 搬运）。
+    在拿到可行方案前，**CTD 的 `LAST_DIM_CONTIGUOUS` 路径视为已达到实用地板**。
+
 ---
 
 ## 四、 R1（4B 硬件转置）的两条实测结论（可迁移）
@@ -205,7 +232,7 @@
       `unaligned`（6720B）继续走暂存 → 7.79（−31%）；`m_16x32x8x8`（每核 16KB）→ 9.70（−5%）。
       官网 **+1.15**（超出 ±0.22 噪声），团队总分 +3.31。**这是 CTD 当天第二笔真实收益。**
 
-- [ ] **H5（FLOOR 实测后新增，天花板最高）`LAST_DIM_CONTIGUOUS` 改为「1 次搬入 + Gather 重排 + 1 次搬出」**
+- [x] **H5（已试，4 版全废，2026-12-09）`LAST_DIM_CONTIGUOUS` 改为「1 次搬入 + Gather 重排 + 1 次搬出」**
       - 依据：FLOOR 4.30/4.35us vs 现值 6.61/7.79us，**可省 2.3~3.4us**。
       - 关键：**不能用 `Muls`/`Adds` 做重排**（向量基址需 32B 对齐，见 DEAD-END-05），必须用 `Gather`。
       - 若 Gather 也不可用，退路是「按 32B 对齐切块 + `DataCopy`」：把 inner 维补到 32B 倍数后

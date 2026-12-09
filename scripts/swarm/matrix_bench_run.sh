@@ -67,7 +67,7 @@ export LD_LIBRARY_PATH=\$V/op_api/lib:\$LD_LIBRARY_PATH
 R=/tmp/bm_${S}; rm -rf \$R; mkdir -p \$R
 for i in ${IDXS}; do
   D=\$R/c\$i; mkdir -p \$D
-  \$A/bin/msprof --output=\$D --aic-metrics=PipeUtilization --application=\"./bench \${DEVICE_ID:-0} \$i\" >\$D/run.log 2>&1
+  timeout 180 \$A/bin/msprof --output=\$D --aic-metrics=PipeUtilization --application=\"./bench \${DEVICE_ID:-0} \$i\" >\$D/run.log 2>&1 || echo \"[WARN] case \$i 超时或失败（kernel 可能挂死）\"
 done
 echo __DONE__
 '" || { echo "[ERR] 远端编译/采集失败"; exit 1; }
