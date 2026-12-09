@@ -20,6 +20,35 @@ constexpr uint32_t MAX_PAD_BLOCK_COUNT = 4095U;
 constexpr uint64_t MAX_DATACOPY_BLOCKS = 65535ULL;
 constexpr uint64_t MAX_U32_STRIDE = 0xFFFFFFFFULL;
 
+// 4 字节（FP32/INT32）数据的硬件块转置：一次 TransDataTo5HD 完成 16 行 × 8 列。
+// 32-bit 元素按「两个 16-bit 半字」参与 5HD，因此目的地址要用 2i / 2i+1 两个
+// 8 元素段配对（这正是 PadV3Grad::TransData5HDHelpers::Transpose2D5HD 的 4 字节分支）。
+// 约定：src 行距 srcStride（元素，需 8 的倍数保证 32B 对齐），
+//       dst 行距 dstStride（元素，需 16 的倍数，因为块在 dst 行内占 m..m+15 列）。
+__aicore__ inline void Transpose16x8Block4Byte(
+    const LocalTensor<float>& dst, uint64_t dstOff, uint64_t dstStride,
+    const LocalTensor<float>& src, uint64_t srcOff, uint64_t srcStride)
+{
+    uint64_t srcList[16];
+    uint64_t dstList[16];
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        srcList[i] = static_cast<uint64_t>(src[srcOff + static_cast<uint64_t>(i) * srcStride].GetPhyAddr());
+    }
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        const uint64_t rOff = dstOff + static_cast<uint64_t>(i) * dstStride;
+        dstList[2U * i] = static_cast<uint64_t>(dst[rOff].GetPhyAddr());
+        dstList[2U * i + 1U] = static_cast<uint64_t>(dst[rOff + 8ULL].GetPhyAddr());
+    }
+
+    TransDataTo5HDParams params;
+    params.dstHighHalf = false;
+    params.srcHighHalf = false;
+    params.repeatTimes = 1U;
+    params.srcRepStride = 0U;
+    params.dstRepStride = 0U;
+    TransDataTo5HD<float>(dstList, srcList, params);
+}
+
 template <typename T>
 class ConfusionTransposeD {
 public:
@@ -61,11 +90,11 @@ private:
 
     __aicore__ inline void CopyGmToUbBytes(
         __gm__ uint8_t* srcPtr, uint32_t rows, uint64_t rowBytes, uint64_t srcGapBytes,
-        const LocalTensor<int8_t>& localBuf) const;
+        const LocalTensor<int8_t>& localBuf, uint64_t ubPitchBytes = 0ULL) const;
 
     __aicore__ inline void CopyUbToGmBytes(
         __gm__ uint8_t* dstPtr, uint32_t rows, uint64_t rowBytes, uint64_t dstGapBytes,
-        const LocalTensor<int8_t>& localBuf) const;
+        const LocalTensor<int8_t>& localBuf, uint64_t ubPitchBytes = 0ULL) const;
 
     __aicore__ inline void ProcessLinearCopy();
     __aicore__ inline void ProcessLastDimContiguous();
@@ -156,22 +185,26 @@ __aicore__ inline void ConfusionTransposeD<T>::Init(
 template <typename T>
 __aicore__ inline void ConfusionTransposeD<T>::CopyGmToUbBytes(
     __gm__ uint8_t* srcPtr, uint32_t rows, uint64_t rowBytes, uint64_t srcGapBytes,
-    const LocalTensor<int8_t>& localBuf) const
+    const LocalTensor<int8_t>& localBuf, uint64_t ubPitchBytes) const
 {
     if (rows == 0U || rowBytes == 0ULL) {
         return;
     }
 
     const uint64_t effGap = (rows > 1U) ? srcGapBytes : 0ULL;
-    const uint64_t ubPitchBytes = AlignUp32(rowBytes);
-    const uint32_t maxStepRows = (rows > 1U && effGap > MAX_U32_STRIDE) ? 1U : MAX_PAD_BLOCK_COUNT;
+    const uint64_t naturalPitch = AlignUp32(rowBytes);
+    const uint64_t ubPitch = (ubPitchBytes != 0ULL) ? ubPitchBytes : naturalPitch;
+    // DMA 到 UB 的行间距只能是 32B 对齐后的自然值；要求别的间距时必须逐行搬。
+    const uint32_t maxStepRows = (ubPitch != naturalPitch)
+        ? 1U
+        : ((rows > 1U && effGap > MAX_U32_STRIDE) ? 1U : MAX_PAD_BLOCK_COUNT);
 
     for (uint32_t rowOff = 0U; rowOff < rows; rowOff += maxStepRows) {
         const uint32_t remRows = rows - rowOff;
         const uint32_t curRows = (remRows > maxStepRows) ? maxStepRows : remRows;
         const uint64_t curGap = (curRows > 1U) ? effGap : 0ULL;
         __gm__ uint8_t* curSrc = srcPtr + static_cast<uint64_t>(rowOff) * (rowBytes + effGap);
-        LocalTensor<int8_t> curDst = localBuf[static_cast<uint32_t>(static_cast<uint64_t>(rowOff) * ubPitchBytes)];
+        LocalTensor<int8_t> curDst = localBuf[static_cast<uint32_t>(static_cast<uint64_t>(rowOff) * ubPitch)];
 
         const uint64_t span =
             rowBytes * static_cast<uint64_t>(curRows) + curGap * static_cast<uint64_t>(curRows - 1U);
@@ -210,22 +243,25 @@ __aicore__ inline void ConfusionTransposeD<T>::CopyGmToUbBytes(
 template <typename T>
 __aicore__ inline void ConfusionTransposeD<T>::CopyUbToGmBytes(
     __gm__ uint8_t* dstPtr, uint32_t rows, uint64_t rowBytes, uint64_t dstGapBytes,
-    const LocalTensor<int8_t>& localBuf) const
+    const LocalTensor<int8_t>& localBuf, uint64_t ubPitchBytes) const
 {
     if (rows == 0U || rowBytes == 0ULL) {
         return;
     }
 
     const uint64_t effGap = (rows > 1U) ? dstGapBytes : 0ULL;
-    const uint64_t ubPitchBytes = AlignUp32(rowBytes);
-    const uint32_t maxStepRows = (rows > 1U && effGap > MAX_U32_STRIDE) ? 1U : MAX_PAD_BLOCK_COUNT;
+    const uint64_t naturalPitch = AlignUp32(rowBytes);
+    const uint64_t ubPitch = (ubPitchBytes != 0ULL) ? ubPitchBytes : naturalPitch;
+    const uint32_t maxStepRows = (ubPitch != naturalPitch)
+        ? 1U
+        : ((rows > 1U && effGap > MAX_U32_STRIDE) ? 1U : MAX_PAD_BLOCK_COUNT);
 
     for (uint32_t rowOff = 0U; rowOff < rows; rowOff += maxStepRows) {
         const uint32_t remRows = rows - rowOff;
         const uint32_t curRows = (remRows > maxStepRows) ? maxStepRows : remRows;
         const uint64_t curGap = (curRows > 1U) ? effGap : 0ULL;
         __gm__ uint8_t* curDst = dstPtr + static_cast<uint64_t>(rowOff) * (rowBytes + effGap);
-        LocalTensor<int8_t> curSrc = localBuf[static_cast<uint32_t>(static_cast<uint64_t>(rowOff) * ubPitchBytes)];
+        LocalTensor<int8_t> curSrc = localBuf[static_cast<uint32_t>(static_cast<uint64_t>(rowOff) * ubPitch)];
 
         const uint64_t span =
             rowBytes * static_cast<uint64_t>(curRows) + curGap * static_cast<uint64_t>(curRows - 1U);
@@ -546,6 +582,44 @@ __aicore__ inline void ConfusionTransposeD<T>::ProcessTranspose2DTile(
         LocalTensor<int8_t> outBytes = outLocal.template ReinterpretCast<int8_t>();
         CopyUbToGmBytes(dstPtr, curK, outRowBytes, outGapBytes, outBytes);
         transOutQue_.FreeTensor(outLocal);
+    } else if constexpr (sizeof(T) == 4U) {
+        // 4 字节：硬件 5HD 块转置（16 行 × 8 列 / 指令），替代逐元素 GetValue/SetValue。
+        // ubM/ubK 都按 16 元素对齐：dst 块在行内占 m..m+15 列，src 行需 32B 对齐。
+        // 注意 curM/curK 之外的填充区只写进 UB、不会搬出（拷贝只取 curK 行 × curM 元素）。
+        // 输入行间距必须是 DMA 的自然间距（AlignUp32 行字节），否则搬运会错位；
+        // 输出由 5HD 直接写 UB，行距由我们定：16 的倍数（块在行内占 m..m+15 列）。
+        const uint32_t ubK = static_cast<uint32_t>(AlignUp32(inRowBytes) / sizeof(T));
+        const uint32_t ubM = AlignUp16U32(static_cast<uint32_t>(outRowBytes / sizeof(T)));
+
+        LocalTensor<int8_t> inBytes = ubBuf_.Get<int8_t>();
+        LocalTensor<int8_t> outBytes = ubOutBuf_.Get<int8_t>();
+        LocalTensor<float> inF = ubBuf_.Get<float>();
+        LocalTensor<float> outF = ubOutBuf_.Get<float>();
+
+        CopyGmToUbBytes(srcPtr, curM, inRowBytes, inGapBytes, inBytes);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+
+        for (uint32_t m = 0U; m < curM; m += 16U) {
+            const uint64_t srcRowBase = static_cast<uint64_t>(m) * ubK;
+            const uint64_t dstColBase = m;
+            for (uint32_t k = 0U; k < curK; k += 8U) {
+                Transpose16x8Block4Byte(
+                    outF, static_cast<uint64_t>(k) * ubM + dstColBase, ubM,
+                    inF, srcRowBase + k, ubK);
+            }
+        }
+
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+
+        CopyUbToGmBytes(dstPtr, curK, outRowBytes, outGapBytes, outBytes,
+                        static_cast<uint64_t>(ubM) * sizeof(T));
+
+        SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     } else {
         const uint32_t ubK = static_cast<uint32_t>(AlignUp32(inRowBytes) / sizeof(T));
         const uint32_t ubM = static_cast<uint32_t>(AlignUp32(outRowBytes) / sizeof(T));
