@@ -11,6 +11,7 @@
 | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
 | Base | 2026-11 @Bright | `149a031` | 首轮功能通关基线：全量 0/120 + mssanitizer 0 错 + 9/9 泛化 bit-exact PASS | 待补充 `msprof` 基线 | PASS / 0错 | AC / 待补录 | `BASELINE` |
 | **R1** | 2026-12-09 @lead | 见 `submit_bundle`（866 行 .h） | 4B(FP32/INT32) 转置：逐元素 `GetValue/SetValue` → 硬件 `TransDataTo5HD` 16×8 块；UB 入/出行距与 DMA 自然间距解耦 | `d2_64x128` **65.46→7.58（−88%）**、`d3_8x16x32` **66.66→7.08（−89%）**、`d2_17x9` 6.02 / `d2_5x48` 6.34 / `d2_31x37` 6.20（新增尾块用例）、`s_2345` 6.90→7.08、`unaligned_3x5x7x9` 11.62→11.60（后两者走 GENERIC_ND，未触及） | 金标准 **bit-exact 7/7 PASS** / mssanitizer **0 错**（含 block=2 多核） | **Pass / 40.81 → 45.06（+4.25，rank 353→318）** | `KEEP` |
+| **R4** | 2026-12-09 @lead | `.swarm/candidates/CTD_H4_staging.patch` | `LAST_DIM_CONTIGUOUS`：每批一次搬出 → 全量暂存 + 收尾单次搬出（握手 2N→N+1） | `unaligned` **11.34→7.91（−30%）**、`m_16x32x8x8` 10.20→9.50（−7%）、`s_2345` 6.60→6.84（+4%）、`t_1111` 持平；官网可见均值 **5.768→5.636（−2.3%）** | 金标准 5/5 bit-exact / memcheck 0 错（含 block=8 多核） | **44.88（R1 45.11）→ −0.23，噪声内偏负** | `REVERTED` |
 
 ---
 
@@ -127,6 +128,29 @@
 > 与官网 5 个展示用例不是同一批 shape。因此这里的判型用于「结构归因」，
 > 绝对耗时不能直接与官网分对标；跨题可比的是 **pipe 占比与 Top 指令结构**。
 
+- **`[DEAD-END-03]` R2/R3：在 `ROUTE_GENERIC_ND` 上做优化（禁止重试，除非先补 ND 用例）**
+  - 尝试轮次：R2（整块搬入 UB 再逐元素读，2026-12-09）、R3（整行 `Muls(1.0f)` 向量拷贝，同日）
+  - 原假设：ND 路径逐元素 `GetValue(inElemOff)` = 每次一次 HBM 冷读，是 s_2345 4us body 的来源。
+  - 实测现象：**两者都是 0 收益**。`s_2345` R1 7.12 → R2 6.92 → R3 7.02；`unaligned` 11.60 → 11.58 → 11.52。
+  - 根因（**关键**）：**bench 矩阵里没有任何一个用例走 `ROUTE_GENERIC_ND`**。
+    路由优先级是 `LAST_DIM_CONTIGUOUS` → `TRANSPOSE_2D` → `GENERIC_ND`，而所有 4D 用例的 perm 都保留了最后一维
+    （`perm (0,2,1,3)` ⇒ `effPerm[3]==3`），所以 `s_2345`/`unaligned` 走的是 **`ROUTE_LAST_DIM_CONTIGUOUS`**。
+    R2/R3 改的是**从未被跑到的分支** ⇒ 0 收益是必然的。已全部回退。
+  - 教训：**改哪条路径前，先确认 bench 里有用例真的走到那条路径**（本次是第三次踩"优化了不计分路径"的坑）。
+
+- **`[DEAD-END-04]` R3 后补充：`s_2345` 的真实瓶颈不是逐元素，而是每批 DMA 的握手延迟**
+  - 三点消融（首次在 ND/近连续用例上跑，2026-12-09 `floor_ablation.sh ConfusionTransposeD 1 5`，first5 口径）：
+
+    | idx | 用例 | launch | +Init | 全量 | Init | body | body% |
+    | :-- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | 1 | `s_2345`（120 元素） | 2.83 | 3.41 | **6.60** | 0.58 | **3.19** | 48% |
+    | 5 | `unaligned_3x5x7x9`（945） | 2.84 | 3.26 | **11.34** | 0.42 | **8.08** | 71% |
+
+  - 关键换算：`unaligned` 的 8.08us ÷ 21 批 = **0.385us/批**；`s_2345` 的 3.19us ÷ 8 批 = **0.399us/批**。
+    两题**每批成本完全一致**，且与元素数无关 ⇒ body 是**纯每批固定开销**（2 次 `DataCopyPad` + 4 个 event 握手）。
+  - 批数由 tiling 决定：`outerCount / runDim`（`runDim = outShape[rank-2]`），即"输入里连续的一段"才能合成一批。
+  - ⇒ 下一个方向不是向量化，而是**减少批数/减少握手**（见 Backlog H4）。
+
 ---
 
 ## 四、 R1（4B 硬件转置）的两条实测结论（可迁移）
@@ -143,3 +167,19 @@
    但 5 个可见用例耗时几乎没变（5.68→5.77us，噪声内），说明**计分集里的可见部分走的是
    `ROUTE_GENERIC_ND`（4D）**。分数仍 +4.25 ⇒ 隐藏集里确有 2D/3D 用例被救回。
    推论：**CTD 剩余的最大靶子是 `ROUTE_GENERIC_ND` 的逐元素标量 GM 读写**（`.h` 的 ND 分支）。
+
+- [ ] **H4（已试一次，回退；需加"小 shape 门控"后再试）`ROUTE_LAST_DIM_CONTIGUOUS`：全量暂存 + 单次搬出**
+      - 现状：每批 = `CopyGmToUbBytes` → event → `CopyUbToGmBytes` → event，共 `outerCount/runDim` 批，
+        **每批 0.39us**（`s_2345` 8 批 3.19us，`unaligned` 21 批 8.08us）。
+      - 改法：输入行本来就按 `AlignUp32(innerBytes)` 落到 UB；把每批的 dataCopy **直接落到同一个暂存区的最终偏移**，
+        循环结束后**只做 1 次 `CopyUbToGmBytes`**（行距同样是 `AlignUp32(innerBytes)`，天然对齐）。
+        ⇒ 握手从 2×N 次降到 N+1 次。
+      - 门槛：`outerCount * AlignUp32(innerBytes) <= singleTileBytes_`，装不下就退回现路径。
+      - 预估：`s_2345` 3.19 → ~1.6us（6.60 → ~5.0us）、`unaligned` 8.08 → ~4us（11.34 → ~7.3us）。
+
+      **R4 实测结论（2026-12-09）**：本地大赚、官网不兑现。
+      `unaligned` −30%、`m_16x32x8x8` −7%，但 `s_2345`（120 元素）+4%，而官网 **44.88 vs 45.11（−0.23，噪声内偏负）**。
+      可见均值反而变快（5.768→5.636）⇒ 隐藏集以**极小 shape** 为主，暂存路径的"一次大搬出"对它们没有收益，
+      反被 `s_2345` 那 4% 抵消。
+      **下一次要加门控**：只在 `outerCount * AlignUp32(innerBytes) >= 4KB`（或 `outerCount >= 64`）时走暂存路径，
+      小 shape 保持 R1 的逐批乒乓。这样 `unaligned` 与 `m_16x32x8x8` 的收益能留下、`s_2345` 的退化被排除。
