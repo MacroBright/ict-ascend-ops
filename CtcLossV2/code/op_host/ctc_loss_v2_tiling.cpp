@@ -186,9 +186,9 @@ uint64_t ComputeRoute0StateBytes(
     const uint64_t lPad = AlignUpU64(sMax + 1ULL, 64ULL);
     const uint64_t maskUBytes = AlignUpU64(uPad / 8ULL, 32ULL);
 
-    // prevAlpha(U_pad+8), curAlpha(U_pad+8), la2, la3, maxAlpha, emitLogProb,
-    // shift1Off, shift2Off, stateCharOff, idxVec = 10 * U_pad * 4 + 64
-    uint64_t total = 10ULL * uPad * 4ULL + 64ULL;
+    // prevAlpha(U_pad+8), curAlpha(U_pad+8), skipFlags, la2, la3, maxAlpha,
+    // emitLogProb, shift1Off, shift2Off, stateCharOff, idxVec = 11 * U_pad * 4 + 64
+    uint64_t total = 11ULL * uPad * 4ULL + 64ULL;
     // 5 masks: haveThree, notNegInf, winStart, winEnd, reserved
     total += 5ULL * maskUBytes;
     // targets raw + targets int32 + s_inc + e_inc

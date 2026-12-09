@@ -212,7 +212,7 @@ private:
     // 状态与计算缓冲
     TBuf<TPosition::VECCALC> prevAlphaBuf_;
     TBuf<TPosition::VECCALC> curAlphaBuf_;
-    TBuf<TPosition::VECCALC> la1Buf_;          // Route 1 使用
+    TBuf<TPosition::VECCALC> la1Buf_;          // Route 0 skip flags / Route 1 shift scratch
     TBuf<TPosition::VECCALC> la2Buf_;
     TBuf<TPosition::VECCALC> la3Buf_;
     TBuf<TPosition::VECCALC> maxAlphaBuf_;
@@ -328,6 +328,7 @@ __aicore__ inline void CtcLossV2<TProb, TIdx>::Init(
 
         pipe_.InitBuffer(prevAlphaBuf_, (tileSU32 + 8U) * sizeof(float));
         pipe_.InitBuffer(curAlphaBuf_, (tileSU32 + 8U) * sizeof(float));
+        pipe_.InitBuffer(la1Buf_, tileSU32 * sizeof(float));
         pipe_.InitBuffer(la2Buf_, tileSU32 * sizeof(float));
         pipe_.InitBuffer(la3Buf_, tileSU32 * sizeof(float));
         pipe_.InitBuffer(maxAlphaBuf_, tileSU32 * sizeof(float));
@@ -865,6 +866,7 @@ __aicore__ inline void CtcLossV2<TProb, TIdx>::ProcessSmallSUbDp()
 
     LocalTensor<float> prevAlpha = prevAlphaBuf_.Get<float>();
     LocalTensor<float> curAlpha = curAlphaBuf_.Get<float>();
+    LocalTensor<float> skipFlags = la1Buf_.Get<float>();
     LocalTensor<float> la2 = la2Buf_.Get<float>();
     LocalTensor<float> la3 = la3Buf_.Get<float>();
     LocalTensor<float> maxAlpha = maxAlphaBuf_.Get<float>();
@@ -1009,7 +1011,7 @@ __aicore__ inline void CtcLossV2<TProb, TIdx>::ProcessSmallSUbDp()
                     charOff = (probSliceNum_ == 1) ? 0U : static_cast<uint32_t>(s_i * 4);
                 }
                 stateCharOff.SetValue(s, charOff);
-                la3.SetValue(s, canSkipVal);
+                skipFlags.SetValue(s, canSkipVal);
             }
             // 若大 C 切片，将 targetsI32 中的非法值 (<0 或 >=C) 规范为 0 以对齐 t>=1 语义
             int32_t tgt0Raw = (s_i > 0) ? targetsI32.GetValue(0) : 0;
@@ -1022,8 +1024,6 @@ __aicore__ inline void CtcLossV2<TProb, TIdx>::ProcessSmallSUbDp()
                 }
             }
             SyncSToV();
-            CompareScalar(haveThreeMask, la3, 0.5f, CMPMODE::GT, activeAlign);
-            PipeBarrier<PIPE_V>();
 
             // 初始化 t = 0 的 prevAlpha
             Duplicate(prevAlpha, negInf, uPad);
@@ -1081,78 +1081,87 @@ __aicore__ inline void CtcLossV2<TProb, TIdx>::ProcessSmallSUbDp()
                         LocalTensor<float> dstA = prevIsBufA ? curAlpha : prevAlpha;
                         LocalTensor<TProb> probRowT = probBatch[bt * static_cast<uint32_t>(probSliceLen_)];
 
-                        GatherEmitLogProbsSmallC(probRowT, stateCharOff, emitLogProb, activeAlign);
-
-                        // 无 GM 往返状态右移
-                        Gather(la2, srcA, shift1Off, 0U, activeAlign);
-                        Gather(la3, srcA, shift2Off, 0U, activeAlign);
+                        Duplicate(dstA, negInf, uPad);
                         PipeBarrier<PIPE_V>();
 
-                        // 三路跳步掩码屏蔽
-                        Select(la3, haveThreeMask, la3, negInf, SELMODE::VSEL_TENSOR_SCALAR_MODE, activeAlign);
-                        PipeBarrier<PIPE_V>();
+                        int64_t st = (start < 0) ? 0 : start;
+                        if (st > static_cast<int64_t>(activeAlign)) {
+                            st = static_cast<int64_t>(activeAlign);
+                        }
+                        const uint32_t firstStateTile = static_cast<uint32_t>(st / 64) * 64U;
+                        const uint32_t windowEnd = static_cast<uint32_t>(effEnd);
+                        LocalTensor<float> probFp32Row;
+                        if constexpr (!std::is_same<TProb, float>::value) {
+                            probFp32Row = probFp32RowBuf_.Get<float>();
+                            Cast(probFp32Row, probRowT, RoundMode::CAST_NONE,
+                                 static_cast<uint32_t>(probSliceLen_));
+                            PipeBarrier<PIPE_V>();
+                        }
 
-                        // logadd3 + 全 -inf 保护
-                        Max(maxAlpha, srcA, la2, activeAlign);
-                        PipeBarrier<PIPE_V>();
-                        Max(maxAlpha, maxAlpha, la3, activeAlign);
-                        PipeBarrier<PIPE_V>();
-
-                        // R2: 全 -inf 保护改为「有限地板夹取」——省掉 Compare+Select 两条指令。
-                        //     三条都是 -inf 时 maxAlpha 被夹到 -3e38（有限），于是
-                        //     Sub=(-inf)-(-3e38)=-inf、Exp->0、Ln(0)=-inf、再加回 -3e38 仍为 -inf，
-                        //     结果与原先"显式 Select 成 negInf"完全一致。
-                        Maxs(maxAlpha, maxAlpha, FINITE_FLOOR, activeAlign);
-                        PipeBarrier<PIPE_V>();
-
-                        Sub(dstA, srcA, maxAlpha, activeAlign);
-                        Sub(la2, la2, maxAlpha, activeAlign);
-                        Sub(la3, la3, maxAlpha, activeAlign);
-                        PipeBarrier<PIPE_V>();
-
-                        Exp(dstA, dstA, activeAlign);
-                        Exp(la2, la2, activeAlign);
-                        Exp(la3, la3, activeAlign);
-                        PipeBarrier<PIPE_V>();
-
-                        Add(dstA, dstA, la2, activeAlign);
-                        PipeBarrier<PIPE_V>();
-                        Add(dstA, dstA, la3, activeAlign);
-                        PipeBarrier<PIPE_V>();
-
-                        Ln(dstA, dstA, activeAlign);
-                        PipeBarrier<PIPE_V>();
-                        Add(dstA, dstA, maxAlpha, activeAlign);
-                        PipeBarrier<PIPE_V>();
-                        Add(dstA, dstA, emitLogProb, activeAlign);
-                        PipeBarrier<PIPE_V>();
-
-                        // R2: 原此处用 notNegInfMask 再 Select 一次；因上面的地板夹取已保证
-                        //     全 -inf 车道的结果为 -inf，此 Select 可安全删除（省 1 条/t）。
-
-                        // [start, effEnd) 剪枝窗口掩码
-                        // R1: 窗口左边界 [0,start) 是起始于 0 的连续区间，用区间 Duplicate 取代
-                        //     "CompareScalar(idxVec) + Select"（省 2 条/t）。右边界保留原掩码：
-                        //     其起点 effEnd 不是 32B 对齐，Duplicate 会触发 kernel 异常（实测 507035）。
-                        {
-                            int64_t st = (start < 0) ? 0 : start;
-                            if (st > static_cast<int64_t>(activeAlign)) {
-                                st = static_cast<int64_t>(activeAlign);
+                        for (uint32_t stateBase = firstStateTile; stateBase < windowEnd; stateBase += 64U) {
+                            uint32_t tileLen = activeAlign - stateBase;
+                            if (tileLen > 64U) {
+                                tileLen = 64U;
                             }
-                            if (st > 0) {
-                                Duplicate(dstA, negInf, static_cast<uint32_t>(st));
+
+                            if constexpr (std::is_same<TProb, float>::value) {
+                                Gather(emitLogProb, probRowT, stateCharOff[stateBase], 0U, tileLen);
+                            } else {
+                                Gather(emitLogProb, probFp32Row, stateCharOff[stateBase], 0U, tileLen);
+                            }
+                            PipeBarrier<PIPE_V>();
+
+                            Gather(la2, srcA, shift1Off[stateBase], 0U, tileLen);
+                            Gather(la3, srcA, shift2Off[stateBase], 0U, tileLen);
+                            PipeBarrier<PIPE_V>();
+
+                            CompareScalar(haveThreeMask, skipFlags[stateBase], 0.5f, CMPMODE::GT, tileLen);
+                            PipeBarrier<PIPE_V>();
+                            Select(la3, haveThreeMask, la3, negInf,
+                                   SELMODE::VSEL_TENSOR_SCALAR_MODE, tileLen);
+                            PipeBarrier<PIPE_V>();
+
+                            Max(maxAlpha, srcA[stateBase], la2, tileLen);
+                            PipeBarrier<PIPE_V>();
+                            Max(maxAlpha, maxAlpha, la3, tileLen);
+                            PipeBarrier<PIPE_V>();
+                            Maxs(maxAlpha, maxAlpha, FINITE_FLOOR, tileLen);
+                            PipeBarrier<PIPE_V>();
+
+                            Sub(dstA[stateBase], srcA[stateBase], maxAlpha, tileLen);
+                            Sub(la2, la2, maxAlpha, tileLen);
+                            Sub(la3, la3, maxAlpha, tileLen);
+                            PipeBarrier<PIPE_V>();
+
+                            Exp(dstA[stateBase], dstA[stateBase], tileLen);
+                            Exp(la2, la2, tileLen);
+                            Exp(la3, la3, tileLen);
+                            PipeBarrier<PIPE_V>();
+
+                            Add(dstA[stateBase], dstA[stateBase], la2, tileLen);
+                            PipeBarrier<PIPE_V>();
+                            Add(dstA[stateBase], dstA[stateBase], la3, tileLen);
+                            PipeBarrier<PIPE_V>();
+                            Ln(dstA[stateBase], dstA[stateBase], tileLen);
+                            PipeBarrier<PIPE_V>();
+                            Add(dstA[stateBase], dstA[stateBase], maxAlpha, tileLen);
+                            PipeBarrier<PIPE_V>();
+                            Add(dstA[stateBase], dstA[stateBase], emitLogProb, tileLen);
+                            PipeBarrier<PIPE_V>();
+
+                            if (static_cast<int64_t>(stateBase) < st) {
+                                Duplicate(dstA[stateBase], negInf,
+                                          static_cast<uint32_t>(st - static_cast<int64_t>(stateBase)));
                                 PipeBarrier<PIPE_V>();
                             }
-                        }
-                        CompareScalar(winEndMask, idxVec, static_cast<float>(effEnd), CMPMODE::LT, activeAlign);
-                        PipeBarrier<PIPE_V>();
-                        Select(dstA, winEndMask, dstA, negInf, SELMODE::VSEL_TENSOR_SCALAR_MODE, activeAlign);
-                        PipeBarrier<PIPE_V>();
-
-                        // 若 activeAlign < uPad，填充剩余部分 [activeAlign .. uPad-1] 为 -inf
-                        if (activeAlign < uPad) {
-                            Duplicate(dstA[activeAlign], negInf, uPad - activeAlign);
-                            PipeBarrier<PIPE_V>();
+                            if (stateBase + tileLen > windowEnd) {
+                                CompareScalar(winEndMask, idxVec[stateBase], static_cast<float>(effEnd),
+                                              CMPMODE::LT, tileLen);
+                                PipeBarrier<PIPE_V>();
+                                Select(dstA[stateBase], winEndMask, dstA[stateBase], negInf,
+                                       SELMODE::VSEL_TENSOR_SCALAR_MODE, tileLen);
+                                PipeBarrier<PIPE_V>();
+                            }
                         }
 
                         __gm__ uint8_t* alphaDstPtr = logAlphaPtr_ +

@@ -38,7 +38,7 @@ constexpr size_t MAX_VAR_RANK = 8U;
 constexpr uint64_t RESERVED_UB_BYTES = 16384ULL;    // 16 KB 系统与栈安全余量
 constexpr uint64_t QUANT_UB_BUDGET = 40960ULL;      // 40 KB LittleQuant 量化参数常驻上限
 constexpr uint64_t MAX_INDICES_CACHE_BYTES = 8192ULL;
-constexpr uint64_t MIN_BYTES_PER_CORE = 16384ULL;   // 16 KB 小 Shape 防空转粒度
+constexpr uint64_t MIN_BYTES_PER_CORE = 8192ULL;    // 8 KB 小 Shape 防空转粒度（E2 单变量扫档）
 constexpr int64_t MAX_PAD_BLOCK_COUNT = 4095;       // DataCopyPad blockCount 上限
 constexpr int64_t MAX_LARGE_QUANT_TILE_L = 4096;    // LargeQuant 尾轴分片上限 (64 对齐)
 

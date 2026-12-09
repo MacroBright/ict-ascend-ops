@@ -41,11 +41,13 @@ opdev - 华为 ACT 算子开发工作台 (CANNLab 910B 主力 + 310B 备选)
   profile <OpName> [idx]   [910B] 单例 pipe 分量采集（msprof --aic-metrics，默认 PipeUtilization）
   metrics <OpName> [idxs] [label] 批量采集多 case 的 pipe 构成并输出 metrics.json（含判型）
   sim <OpName> [idx] [label]      910B3 指令级仿真（msprof op simulator，0 卡时，约 10~30min）
+  bench <OpName> [idxs...]        [910B] 持锁运行外部形态矩阵 (.swarm/bench_src): 先裸跑直调+金标准，再采集 first5_us
   record <OpName> [idx] [label] [910B] 采集可复现性能实验记录 -> perf_records/ & TUNING_LOG.md
   suite-record <OpName> <label> [idxs] [910B] 批量采集多 Case 代理矩阵与 Geomean 汇总
   compare <OpName> [runA] [runB] 对比历史性能记录 (默认 Baseline vs 最新; 支持 --all)
-  digest <OpName> [run_id] 生成 ~1.5KB TelemetryDigest (自动附带 Top-5 调优经验与黑名单)
+  digest <OpName> [run_id] 生成 ~1.5KB TelemetryDigest (含 MatrixBench + Top-5 经验 + 榜单差距)
   revert <OpName> [run/label] [reason] 标记 REVERTED 并从最新好快照还原 7 核心文件
+  champion <save|show|diff|restore> <OpName> [args] 管理最高官网分冠军 7 文件快照与 latest 掉分还原
   exp-query <OpName>       按算子族与最新硬件瓶颈指纹召回 Top-5 调优经验卡
   exp-distill <OpName>     扫描 perf_records/ 提取待蒸馏的正/负反馈候选经验
   exp-feedback <ID> <Op> <ACCEPTED|REVERTED> [delta%] [metric] 在线更新经验卡命中率与分级
@@ -800,27 +802,104 @@ cmd_compare() {
     python3 "${LOCAL_ROOT}/scripts/perf_record.py" compare "${records_dir}" "$@"
 }
 
+cmd_bench() {
+    local op_name="${1:?用法: ./scripts/opdev bench <OpName> [case_idx ...]}"
+    local lock_sh="${LOCAL_ROOT}/scripts/swarm/lock.sh"
+    local bench_sh="${LOCAL_ROOT}/scripts/swarm/matrix_bench_run.sh"
+    if [[ ! -x "${bench_sh}" ]]; then
+        echo "[ERROR] 缺少脚本: ${bench_sh}" >&2
+        exit 1
+    fi
+    if [[ -x "${lock_sh}" ]]; then
+        "${lock_sh}" run measure -- "${bench_sh}" "$@"
+    else
+        "${bench_sh}" "$@"
+    fi
+}
+
+cmd_champion() {
+    local action="${1:?用法: ./scripts/opdev champion <save|show|diff|restore> <OpName> [args...]}"
+    local op_name="${2:?缺少 OpName}"
+    shift 2 || true
+    python3 "${LOCAL_ROOT}/scripts/swarm/champion.py" "${action}" --op "${op_name}" "$@"
+}
+
 cmd_digest() {
     local op_name="${1:-ConcatD}"
     shift || true
     local records_dir="${LOCAL_ROOT}/${op_name}/perf_records"
-    if [[ ! -d "${records_dir}" ]]; then
-        echo "[ERROR] 性能记录目录不存在: ${records_dir} (请先运行 ./scripts/opdev record ${op_name})"
+    local has_rec=0 has_bm=0
+    if [[ -d "${records_dir}" ]]; then
+        if compgen -G "${records_dir}/*/record.json" >/dev/null 2>&1; then
+            has_rec=1
+        fi
+        if compgen -G "${records_dir}/*_benchmatrix/matrix.json" >/dev/null 2>&1; then
+            has_bm=1
+        fi
+    fi
+    if [[ "${has_rec}" == "0" && "${has_bm}" == "0" ]]; then
+        echo "[ERROR] 性能记录目录不存在或尚无 record.json/matrix.json: ${records_dir} (请先运行 ./scripts/opdev bench ${op_name} 或 suite-record)" >&2
         exit 1
     fi
-    python3 "${LOCAL_ROOT}/scripts/perf_record.py" digest "${records_dir}" "$@"
+    if [[ "${has_rec}" == "1" ]]; then
+        python3 "${LOCAL_ROOT}/scripts/perf_record.py" digest "${records_dir}" "$@"
+    fi
     local is_json=0 arg
     for arg in "$@"; do
         [[ "${arg}" == "json" || "${arg}" == "--format=json" ]] && is_json=1
     done
-    local kb_file="${LOCAL_ROOT}/docs/experience/playbook.jsonl"
-    if [[ "${is_json}" == "0" && -f "${kb_file}" ]]; then
-        echo ""
-        python3 "${LOCAL_ROOT}/scripts/exp_kb.py" query \
-            --kb "${kb_file}" \
-            --op "${op_name}" \
-            --records-dir "${records_dir}" \
-            --top-k 5 || true
+    if [[ "${is_json}" == "0" ]]; then
+        if [[ "${has_bm}" == "1" ]]; then
+            echo ""
+            python3 - "${records_dir}" "${op_name}" <<'PYEOF'
+import json
+import sys
+from pathlib import Path
+
+rec_dir, op_name = Path(sys.argv[1]), sys.argv[2]
+mfiles = sorted(rec_dir.glob("*_benchmatrix/matrix.json"))
+if not mfiles:
+    raise SystemExit(0)
+latest = mfiles[-1]
+try:
+    data = json.loads(latest.read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(0)
+cases = data.get("cases", [])
+valid = [c for c in cases if c.get("first5_us") is not None]
+slowest = sorted(valid, key=lambda c: -float(c["first5_us"]))[:3]
+print(f"### MatrixBench ({op_name} | first5_us 官网口径 | {latest.parent.name})")
+print(
+    f"- **Direct Gate**: pass={data.get('direct_pass', '?')} fail={data.get('direct_fail', '?')} | "
+    f"**geomean_first5**: `{data.get('geomean_first5_us')} us` | repeats={data.get('repeats', 1)}"
+)
+if slowest:
+    top_str = "; ".join(
+        f"case{c.get('idx')}={c.get('first5_us')}us(blk={c.get('block')},dom={c.get('dominant_pipe')})"
+        for c in slowest
+    )
+    print(f"- **Top-3 Slowest**: {top_str}")
+PYEOF
+        fi
+        local kb_file="${LOCAL_ROOT}/docs/experience/playbook.jsonl"
+        if [[ -f "${kb_file}" ]]; then
+            echo ""
+            python3 "${LOCAL_ROOT}/scripts/exp_kb.py" query \
+                --kb "${kb_file}" \
+                --op "${op_name}" \
+                --records-dir "${records_dir}" \
+                --top-k 5 || true
+        fi
+        local lb_script="${LOCAL_ROOT}/scripts/swarm/leaderboard.py"
+        if [[ -f "${lb_script}" && -f "${LOCAL_ROOT}/.swarm/leaderboard.json" ]]; then
+            local gap_line
+            gap_line=$(python3 "${lb_script}" gap 2>/dev/null | grep -E "^\|\s*\`?${op_name}\`?" | head -n 1 || true)
+            if [[ -n "${gap_line}" ]]; then
+                echo ""
+                echo "### Leaderboard Gap"
+                echo "${gap_line}"
+            fi
+        fi
     fi
 }
 
@@ -923,6 +1002,8 @@ case "${COMMAND}" in
     profile)      cmd_profile "$@" ;;
     metrics)      cmd_metrics "$@" ;;
     sim)          cmd_sim "$@" ;;
+    bench)        cmd_bench "$@" ;;
+    champion)     cmd_champion "$@" ;;
     record)       cmd_record "$@" ;;
     suite-record) cmd_suite_record "$@" ;;
     compare)      cmd_compare "$@" ;;

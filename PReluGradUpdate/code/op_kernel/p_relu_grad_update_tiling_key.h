@@ -1,6 +1,6 @@
 /*!
  * \file p_relu_grad_update_tiling_key.h
- * \brief PReluGradUpdate Tiling 模板参数定义 (FP16 / FP32 / BF16)
+ * \brief PReluGradUpdate Tiling 模板参数定义 (dtypeMode x routeCls = 12 模板)
  */
 
 #ifndef __PRELUGRADUPDATE_TILING_KEY_H__
@@ -8,23 +8,40 @@
 
 #include "ascendc/host_api/tiling/template_argument.h"
 
-#define PRELUGRADUPDATE_TPL_SCH_MODE_0 0 // DT_FLOAT16 (half, FP32 compute)
-#define PRELUGRADUPDATE_TPL_SCH_MODE_1 1 // DT_FLOAT   (float, native FP32 compute)
-#define PRELUGRADUPDATE_TPL_SCH_MODE_2 2 // DT_BF16    (bfloat16_t, FP32 compute)
+#define PRELUGRADUPDATE_DTYPE_FP16 0 // DT_FLOAT16 (half, FP32 compute)
+#define PRELUGRADUPDATE_DTYPE_FP32 1 // DT_FLOAT   (float, native FP32 compute)
+#define PRELUGRADUPDATE_DTYPE_BF16 2 // DT_BF16    (bfloat16_t, FP32 compute)
+
+#define PRELUGRADUPDATE_ROUTE_SCALAR_1D     0 // Route 0: 1D scalar weight
+#define PRELUGRADUPDATE_ROUTE_CHANNEL_SLICE 1 // Route 1: channel slice scalar weight
+#define PRELUGRADUPDATE_ROUTE_PACKED_2D     2 // Route 2: packed 2D (2A_SPLIT_N / 2A_SPLIT_C / 2B_SHORT_S)
+#define PRELUGRADUPDATE_ROUTE_BROADCAST_ND  3 // Route 3: generic collapsed ND broadcast
 
 ASCENDC_TPL_ARGS_DECL(
     PReluGradUpdate,
     ASCENDC_TPL_UINT_DECL(
-        schMode, 2, ASCENDC_TPL_UI_LIST,
-        PRELUGRADUPDATE_TPL_SCH_MODE_0,
-        PRELUGRADUPDATE_TPL_SCH_MODE_1,
-        PRELUGRADUPDATE_TPL_SCH_MODE_2));
+        dtypeMode, 2, ASCENDC_TPL_UI_LIST,
+        PRELUGRADUPDATE_DTYPE_FP16,
+        PRELUGRADUPDATE_DTYPE_FP32,
+        PRELUGRADUPDATE_DTYPE_BF16),
+    ASCENDC_TPL_UINT_DECL(
+        routeCls, 2, ASCENDC_TPL_UI_LIST,
+        PRELUGRADUPDATE_ROUTE_SCALAR_1D,
+        PRELUGRADUPDATE_ROUTE_CHANNEL_SLICE,
+        PRELUGRADUPDATE_ROUTE_PACKED_2D,
+        PRELUGRADUPDATE_ROUTE_BROADCAST_ND));
 
 ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
     ASCENDC_TPL_UINT_SEL(
-        schMode, ASCENDC_TPL_UI_LIST,
-        PRELUGRADUPDATE_TPL_SCH_MODE_0,
-        PRELUGRADUPDATE_TPL_SCH_MODE_1,
-        PRELUGRADUPDATE_TPL_SCH_MODE_2)));
+        dtypeMode, ASCENDC_TPL_UI_LIST,
+        PRELUGRADUPDATE_DTYPE_FP16,
+        PRELUGRADUPDATE_DTYPE_FP32,
+        PRELUGRADUPDATE_DTYPE_BF16),
+    ASCENDC_TPL_UINT_SEL(
+        routeCls, ASCENDC_TPL_UI_LIST,
+        PRELUGRADUPDATE_ROUTE_SCALAR_1D,
+        PRELUGRADUPDATE_ROUTE_CHANNEL_SLICE,
+        PRELUGRADUPDATE_ROUTE_PACKED_2D,
+        PRELUGRADUPDATE_ROUTE_BROADCAST_ND)));
 
 #endif // __PRELUGRADUPDATE_TILING_KEY_H__

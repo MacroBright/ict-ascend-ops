@@ -30,7 +30,7 @@ constexpr size_t OUTPUT_IDX_UPDATE = 1U;
 
 constexpr uint32_t WS_SYS_SIZE = 0U;
 constexpr uint64_t RESERVED_UB_BYTES = 24576ULL;   // 16 KB 安全余量 + 8 KB Select Mode 1/2 隐式临时 UB
-constexpr uint64_t SCALAR_AUX_UB_BYTES = 128ULL;   // scalarRaw(32B) + scalarFp32(32B) + 64B 余量
+constexpr uint64_t SCALAR_AUX_UB_BYTES = 768ULL;   // scalarRaw(256B) + scalarFp32(256B) + zero64(256B)
 // R11（2026-12-09，最终）：4096 -> 2048（>16KB 档加核）。
 // 线上扫档结果（该档粒度 -> 官网分）：8192→41.80 / 4096→42.47 / **2048→42.57** / 1024→41.56
 // => 峰值在 2048，两侧都变差。这是本题该档的最优点。
@@ -91,21 +91,21 @@ inline bool SafeMulU64(uint64_t lhs, uint64_t rhs, uint64_t& out)
 inline bool ResolveDtype(
     ge::DataType dtype,
     uint32_t& elemBytes,
-    uint64_t& tilingKey)
+    uint32_t& dtypeMode)
 {
     if (dtype == ge::DT_FLOAT16) {
         elemBytes = 2U;
-        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_0);
+        dtypeMode = PRELUGRADUPDATE_DTYPE_FP16;
         return true;
     }
     if (dtype == ge::DT_FLOAT) {
         elemBytes = 4U;
-        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_1);
+        dtypeMode = PRELUGRADUPDATE_DTYPE_FP32;
         return true;
     }
     if (dtype == ge::DT_BF16) {
         elemBytes = 2U;
-        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_2);
+        dtypeMode = PRELUGRADUPDATE_DTYPE_BF16;
         return true;
     }
     return false;
@@ -224,25 +224,26 @@ inline uint64_t ComputeUbTileElems(
     bool needWeightVec,
     bool needFp32InputBufsForFloat)
 {
-    // Exact UB bytes per element:
-    //   4 queues * BUFFER_NUM(2) * elemBytes
-    //   + VECCALC FP32 buffers:
-    //     - FP32: wMulGrad + fMulGrad + zero (+ wVec) (+ gradsFp32 + featuresFp32 in Route 3)
-    //     - FP16/BF16: gradsFp32 + featuresFp32 + wMulGrad + fMulGrad + zero (+ wVec)
-    //   + maskBuf: ubTileElems / 8 (plus up to 32B alignment)
-    const uint64_t queueBytesPerElem = 8ULL * static_cast<uint64_t>(elemBytes);
+    // Exact single-TBuf UB bytes per element (NO zeroBuf_):
+    //   2 slots * 4 I/O buffers * elemBytes
+    //   + shared VECCALC scratch:
+    //     - FP32 (Routes 0/1/2): wMulGrad + negF (+ wVec)
+    //     - FP32 (Route 3):      wMulGrad + negF + wVec + gradsFp32 + featuresFp32
+    //     - FP16/BF16:           gradsFp32 + featuresFp32 + wMulGrad + negF (+ wVec)
+    //   + maskBuf: ubTileElems / 8
+    const uint64_t ioBytesPerElem = 8ULL * static_cast<uint64_t>(elemBytes);
     uint64_t calcBytesPerElem = 0ULL;
     if (elemBytes == 4U) {
-        calcBytesPerElem = 12ULL + (needWeightVec ? 4ULL : 0ULL) + (needFp32InputBufsForFloat ? 8ULL : 0ULL);
+        calcBytesPerElem = 8ULL + (needWeightVec ? 4ULL : 0ULL) + (needFp32InputBufsForFloat ? 8ULL : 0ULL);
     } else {
-        calcBytesPerElem = 20ULL + (needWeightVec ? 4ULL : 0ULL);
+        calcBytesPerElem = 16ULL + (needWeightVec ? 4ULL : 0ULL);
     }
-    // Use 8x numerator to avoid floating point: (8 * (queue + calc) + 1) / 8 bytes per elem.
-    const uint64_t denomEighths = 8ULL * (queueBytesPerElem + calcBytesPerElem) + 1ULL;
-    if (availUbBytes <= 64ULL) {
+    // Use 8x numerator to avoid floating point: (8 * (io + calc) + 1) / 8 bytes per elem.
+    const uint64_t denomEighths = 8ULL * (ioBytesPerElem + calcBytesPerElem) + 1ULL;
+    if (availUbBytes <= 2048ULL) {
         return 0ULL;
     }
-    const uint64_t usable = availUbBytes - 64ULL; // mask 32B align + safety margin
+    const uint64_t usable = availUbBytes - 2048ULL; // 256B alignment padding across sub-buffers
     uint64_t rawElems = (usable * 8ULL) / denomEighths;
     uint64_t alignedElems = AlignDownU64(rawElems, VECTOR_ALIGN_ELEMS);
     if (alignedElems < VECTOR_ALIGN_ELEMS) {
@@ -260,8 +261,8 @@ inline uint64_t ComputeWeightCacheBytes(uint64_t dimC, uint32_t elemBytes)
 {
     const uint64_t alignElems = 32ULL / static_cast<uint64_t>(elemBytes);
     const uint64_t alignedC = AlignUpU64(dimC, alignElems);
-    const uint64_t fp32Bytes = alignedC * 4ULL;
-    const uint64_t rawBytes = (elemBytes == 2U) ? (alignedC * 2ULL) : 0ULL;
+    const uint64_t fp32Bytes = AlignUpU64(alignedC * 4ULL, 256ULL);
+    const uint64_t rawBytes = (elemBytes == 2U) ? AlignUpU64(alignedC * 2ULL, 256ULL) : 0ULL;
     return fp32Bytes + rawBytes;
 }
 
@@ -424,8 +425,8 @@ static ge::graphStatus PReluGradUpdateTilingFunc(gert::TilingContext* context)
     }
 
     uint32_t elemBytes = 4U;
-    uint64_t tilingKey = 0ULL;
-    if (!ResolveDtype(dtype, elemBytes, tilingKey)) {
+    uint32_t dtypeMode = 0U;
+    if (!ResolveDtype(dtype, elemBytes, dtypeMode)) {
         OP_LOGE(context, "PReluGradUpdate: unsupported dtype %d.", static_cast<int>(dtype));
         return ge::GRAPH_FAILED;
     }
@@ -482,7 +483,7 @@ static ge::graphStatus PReluGradUpdateTilingFunc(gert::TilingContext* context)
         tiling->routeMode = ROUTE_SCALAR_WEIGHT_1D;
         tiling->usedCores = 1U;
         context->SetBlockDim(1U);
-        context->SetTilingKey(tilingKey);
+        context->SetTilingKey(GET_TPL_TILING_KEY(dtypeMode, PRELUGRADUPDATE_ROUTE_SCALAR_1D));
         return ge::GRAPH_SUCCESS;
     }
 
@@ -558,8 +559,9 @@ static ge::graphStatus PReluGradUpdateTilingFunc(gert::TilingContext* context)
         } else {
             // Route 2: Packed 2D (S == 1 [N, C] or short S [N, C, S])
             tiling->routeMode = ROUTE_CHANNEL_PACKED_2D;
+            const bool canSplitC = (dimS == 1ULL) && (dimN == 1ULL) && (dimC > VECTOR_ALIGN_ELEMS);
             uint64_t availUb = baseUbBudget;
-            if (dimC <= MAX_WEIGHT_CACHE_C) {
+            if (!canSplitC && dimC <= MAX_WEIGHT_CACHE_C) {
                 const uint64_t cacheBytes = ComputeWeightCacheBytes(dimC, elemBytes);
                 if (availUb > cacheBytes + 4096ULL) {
                     tiling->cacheWeightsInUb = 1U;
@@ -572,7 +574,6 @@ static ge::graphStatus PReluGradUpdateTilingFunc(gert::TilingContext* context)
 
             if (dimS == 1ULL) {
                 const uint64_t rowGroup = alignElems / GcdU64(dimC, alignElems);
-                const bool canSplitC = (dimN == 1ULL) && (dimC > VECTOR_ALIGN_ELEMS);
                 if (canSplitC) {
                     // Sub-mode 2A_SPLIT_C: [1, C], split C in 64-element aligned chunks
                     tiling->route2SubMode = ROUTE2_SUB_2A_SPLIT_C;
@@ -671,7 +672,7 @@ static ge::graphStatus PReluGradUpdateTilingFunc(gert::TilingContext* context)
         context->SetBlockDim(static_cast<uint32_t>(actualCores));
     }
 
-    context->SetTilingKey(tilingKey);
+    context->SetTilingKey(GET_TPL_TILING_KEY(dtypeMode, tiling->routeMode));
     return ge::GRAPH_SUCCESS;
 }
 
