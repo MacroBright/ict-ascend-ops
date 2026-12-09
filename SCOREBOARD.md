@@ -10,7 +10,7 @@
 | `ConcatD` | 搬运 / 视图 | **53.66** *(PUB)* | AC | 提交 2026-11-23；本地代码与该提交仅差 3 行注释（已哈希核对） | 空闲 | R3: `TBuf` Ping-Pong + 328B Tiling 瘦身；R4: 双 `tilingKey` + 去栈清零/除法 + 真 1-ahead（`16MB_d1=1.70 TB/s`），官网 53.66 |
 | `PadV3Grad` | 搬运 / 反向 | **40.22** *(V3-C)* | AC | R0 `17.28` -> R7.1 `32.67` -> R11.1 `33.79` -> V2-C `39.98` -> V3-C `40.50` (Rank 113, 2026/12/03) | 空闲 | V3-C (30-Key 专核): `TransDataTo5HD` (`MiniHW`/`Mini3D`/`LargeHSmallW`+1D Gather) + `WPadOnly` + `UltraTiny` + 200B Tiling（本地 25 全集 `18.15us`；按 ROI 暂存轮转） |
 | `StridedSliceGrad` | 搬运 / 反向 | **38.22** *(PUB)* | AC | 首轮已通关（待专项调优） | 空闲 | `.DataTypeForBinQuery` 折叠 240->4 个 `.o`（31.4s），13/13 对抗矩阵 bit-exact PASS |
-| `ConfusionTransposeD` | 搬运 / 视图 | **45.09** *(R1)* | AC | 4B 转置改硬件 5HD（16×8）：`d2_64x128` −88%、`d3_8x16x32` −89%；+4.28 官网兑现。R2/R3（ND 路径）0 收益已排除；R4（暂存+单搬出）本地 −30% 但官网 44.88 噪声内偏负 → 已回退，待加小 shape 门控 | 空闲 | 金标准 bit-exact 7/7 + `mssanitizer` 0 错（含多核） |
+| `ConfusionTransposeD` | 搬运 / 视图 | **46.24** *(R5)* | AC | 4B 转置改硬件 5HD（16×8）：`d2_64x128` −88%、`d3_8x16x32` −89%；+4.28 官网兑现。R5：`LAST_DIM_CONTIGUOUS` 全量暂存+单次搬出（握手 2N→N+1）+ 4KB 小 shape 门控（`unaligned` −31%、4D −5%、`s_2345` 退化消除）；R2/R3 改到未执行分支 0 收益已排除 | 空闲 | 金标准 bit-exact 7/7 + `mssanitizer` 0 错（含多核） |
 | `LayerNormV3` | Vector / 规约 | **32.04** *(R1+R3)* | AC | 首轮已通关（待专项调优） | 空闲 | BF16 7-bit 顺序累加对齐 + 独立可选输出 + 广义 `gamma/beta` 广播（88/88 PASS） |
 | `SyncBatchNormGatherStats` | Vector / 规约 | **39.08** *(PUB)* | AC | 首轮已通关（待专项调优） | 空闲 | 跨核统计量二阶归约逐比特对齐 |
 | `PReluGradUpdate` | Elementwise | **42.57** *(R11，同码 42.35~42.57)* | AC | R7 `256B 粒度` 已提交（Rank 426）；同码噪声 ±1.8 分，属噪声内 | 空闲（已结题） | R2 `MIN_BYTES_PER_CORE` 16KB→4KB（+14.3%）；R3 分层粒度（2KB/4KB）；R7 ≤4KB 档 256B（官网 +1.2%，噪声内） |

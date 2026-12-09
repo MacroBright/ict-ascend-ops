@@ -19,6 +19,7 @@ constexpr int32_t PING_PONG_NUM = 2;
 constexpr uint32_t MAX_PAD_BLOCK_COUNT = 4095U;
 constexpr uint64_t MAX_DATACOPY_BLOCKS = 65535ULL;
 constexpr uint64_t MAX_U32_STRIDE = 0xFFFFFFFFULL;
+constexpr uint64_t H4_STAGE_MIN_BYTES = 4096ULL;  // 暂存路径的最小本核暂存量（见 DEAD-END-04）
 
 // 4 字节（FP32/INT32）数据的硬件块转置：一次 TransDataTo5HD 完成 16 行 × 8 列。
 // 32-bit 元素按「两个 16-bit 半字」参与 5HD，因此目的地址要用 2i / 2i+1 两个
@@ -421,6 +422,65 @@ __aicore__ inline void ConfusionTransposeD<T>::ProcessLastDimContiguous()
 
         const uint64_t runDim = tiling_->outShape[rank - 2U];
         const uint64_t inRowStrideBytes = tiling_->permInStride[rank - 2U] * sizeof(T);
+
+        // ---- H4：全量暂存 + 单次搬出 ----
+        // 原实现每批 = 一次 DMA 进 + 一次 DMA 出 + 4 个 event，实测 **0.39us/批**且与元素数无关
+        // （s_2345 8 批 3.19us、unaligned 21 批 8.08us）。批数 = outerCount/runDim 由置换决定，改不了；
+        // 但可以把「搬出」从每批一次压成收尾一次：所有批的 DMA 直接落到同一暂存区的最终偏移
+        // （行距天然 = AlignUp32(innerBytes)，与 CopyUbToGmBytes 读出的行距一致），最后一次写回 GM。
+        {
+            const uint64_t h4Rows = endRow - startRow;
+            // 小 shape 门控：s_2345（24 行 × 32B = 768B）走暂存反而 +3.6%（官网 44.88 vs 45.11）
+            // ⇒ 只在本核暂存量 >= 4KB 时才切到暂存路径，小 shape 保持 R1 的逐批乒乓。
+            const uint64_t h4StageBytes = h4Rows * ubPitchBytes;
+            if (h4Rows > 0ULL && h4StageBytes >= H4_STAGE_MIN_BYTES && h4StageBytes <= singleTileBytes_) {
+                LocalTensor<int8_t> h4Stage = allBuf[0];
+                const uint64_t h4Batch = (maxBatch > 0ULL) ? maxBatch : 1ULL;
+
+                for (uint64_t r = startRow; r < endRow;) {
+                    uint64_t tmp = r;
+                    uint64_t inElemOff = 0ULL;
+                    uint64_t cRun = 0ULL;
+                    for (int32_t d = static_cast<int32_t>(rank) - 2; d >= 0; --d) {
+                        const uint64_t dim = tiling_->outShape[d];
+                        const uint64_t coord = tmp % dim;
+                        tmp /= dim;
+                        if (d == static_cast<int32_t>(rank) - 2) {
+                            cRun = coord;
+                        }
+                        inElemOff += coord * tiling_->permInStride[d];
+                    }
+
+                    uint64_t batchRows = endRow - r;
+                    const uint64_t availInRun = runDim - cRun;
+                    if (batchRows > availInRun) { batchRows = availInRun; }
+                    if (batchRows > h4Batch) { batchRows = h4Batch; }
+                    if (batchRows > 1ULL && (inRowStrideBytes < innerBytes ||
+                                             (inRowStrideBytes - innerBytes) > MAX_U32_STRIDE)) {
+                        batchRows = 1ULL;
+                    }
+
+                    const uint64_t srcGapBytes = (batchRows > 1ULL) ? (inRowStrideBytes - innerBytes) : 0ULL;
+                    LocalTensor<int8_t> h4Dst =
+                        h4Stage[static_cast<uint32_t>((r - startRow) * ubPitchBytes)];
+                    CopyGmToUbBytes(xBytesPtr_ + inElemOff * sizeof(T), static_cast<uint32_t>(batchRows),
+                                    innerBytes, srcGapBytes, h4Dst);
+                    r += batchRows;
+                }
+
+                // DMA 进已按序下发，一次配对保证全部完成；随后唯一一次搬出。
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                CopyUbToGmBytes(yBytesPtr_ + startRow * innerBytes, static_cast<uint32_t>(h4Rows),
+                                innerBytes, 0ULL, h4Stage);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                // 消费函数开头 Set 的两个初始事件，避免提前 return 后残留 flag
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+                return;
+            }
+        }
 
         for (uint64_t r = startRow; r < endRow;) {
             uint64_t tmp = r;

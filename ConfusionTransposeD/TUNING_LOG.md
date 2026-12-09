@@ -12,6 +12,7 @@
 | Base | 2026-11 @Bright | `149a031` | 首轮功能通关基线：全量 0/120 + mssanitizer 0 错 + 9/9 泛化 bit-exact PASS | 待补充 `msprof` 基线 | PASS / 0错 | AC / 待补录 | `BASELINE` |
 | **R1** | 2026-12-09 @lead | 见 `submit_bundle`（866 行 .h） | 4B(FP32/INT32) 转置：逐元素 `GetValue/SetValue` → 硬件 `TransDataTo5HD` 16×8 块；UB 入/出行距与 DMA 自然间距解耦 | `d2_64x128` **65.46→7.58（−88%）**、`d3_8x16x32` **66.66→7.08（−89%）**、`d2_17x9` 6.02 / `d2_5x48` 6.34 / `d2_31x37` 6.20（新增尾块用例）、`s_2345` 6.90→7.08、`unaligned_3x5x7x9` 11.62→11.60（后两者走 GENERIC_ND，未触及） | 金标准 **bit-exact 7/7 PASS** / mssanitizer **0 错**（含 block=2 多核） | **Pass / 40.81 → 45.06（+4.25，rank 353→318）** | `KEEP` |
 | **R4** | 2026-12-09 @lead | `.swarm/candidates/CTD_H4_staging.patch` | `LAST_DIM_CONTIGUOUS`：每批一次搬出 → 全量暂存 + 收尾单次搬出（握手 2N→N+1） | `unaligned` **11.34→7.91（−30%）**、`m_16x32x8x8` 10.20→9.50（−7%）、`s_2345` 6.60→6.84（+4%）、`t_1111` 持平；官网可见均值 **5.768→5.636（−2.3%）** | 金标准 5/5 bit-exact / memcheck 0 错（含 block=8 多核） | **44.88（R1 45.11）→ −0.23，噪声内偏负** | `REVERTED` |
+| **R5** | 2026-12-09 @lead | `op_kernel/confusion_transpose_d.h` sha256:`7b23bfea27de` | R4 + **小 shape 门控**：本核暂存量 >= 4KB 才走「全量暂存 + 单次搬出」 | `unaligned` 11.34→**7.79（−31%）**、`m_16x32x8x8` 10.20→**9.70（−5%）**、`s_2345` 6.60→**6.61（退化消除）**、`t_1111` 4.38→4.14；官网可见均值 5.768→5.704 | 金标准 5/5 bit-exact / memcheck 0 错（含 block=8 多核） | **Pass / 45.09 → 46.24（+1.15，rank 278→275，团队总分 918.11→921.42）** | `KEEP` |
 
 ---
 
@@ -168,7 +169,7 @@
    `ROUTE_GENERIC_ND`（4D）**。分数仍 +4.25 ⇒ 隐藏集里确有 2D/3D 用例被救回。
    推论：**CTD 剩余的最大靶子是 `ROUTE_GENERIC_ND` 的逐元素标量 GM 读写**（`.h` 的 ND 分支）。
 
-- [ ] **H4（已试一次，回退；需加"小 shape 门控"后再试）`ROUTE_LAST_DIM_CONTIGUOUS`：全量暂存 + 单次搬出**
+- [x] **H4（已完成，2026-12-09 R5，官网 45.09→46.24）`ROUTE_LAST_DIM_CONTIGUOUS`：全量暂存 + 单次搬出 + 小 shape 门控**
       - 现状：每批 = `CopyGmToUbBytes` → event → `CopyUbToGmBytes` → event，共 `outerCount/runDim` 批，
         **每批 0.39us**（`s_2345` 8 批 3.19us，`unaligned` 21 批 8.08us）。
       - 改法：输入行本来就按 `AlignUp32(innerBytes)` 落到 UB；把每批的 dataCopy **直接落到同一个暂存区的最终偏移**，
@@ -183,3 +184,8 @@
       反被 `s_2345` 那 4% 抵消。
       **下一次要加门控**：只在 `outerCount * AlignUp32(innerBytes) >= 4KB`（或 `outerCount >= 64`）时走暂存路径，
       小 shape 保持 R1 的逐批乒乓。这样 `unaligned` 与 `m_16x32x8x8` 的收益能留下、`s_2345` 的退化被排除。
+
+      **R5 定论（2026-12-09）**：门控阈值取 `H4_STAGE_MIN_BYTES = 4096`（本核暂存量字节数），
+      即 `h4Rows * ubPitchBytes >= 4096` 才启用。效果：`s_2345`（768B）退回 R1 逐批乒乓 → 6.60→6.61（退化消除）；
+      `unaligned`（6720B）继续走暂存 → 7.79（−31%）；`m_16x32x8x8`（每核 16KB）→ 9.70（−5%）。
+      官网 **+1.15**（超出 ±0.22 噪声），团队总分 +3.31。**这是 CTD 当天第二笔真实收益。**
