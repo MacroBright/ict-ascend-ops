@@ -152,6 +152,21 @@
   - 批数由 tiling 决定：`outerCount / runDim`（`runDim = outShape[rank-2]`），即"输入里连续的一段"才能合成一批。
   - ⇒ 下一个方向不是向量化，而是**减少批数/减少握手**（见 Backlog H4）。
 
+- **`[DEAD-END-05]` R6：整块搬入 + UB 内 `Muls` 重排（向量基址必须 32B 对齐，否则 `ACL 507035`）**
+  - 尝试轮次：R6（2026-12-09）
+  - 动机（**FLOOR 实测**）：把 `LAST_DIM_CONTIGUOUS` 简化成「1 次搬入 + 1 次搬出」后测得
+    `s_2345` **6.61 → 4.30us**、`unaligned` **7.79 → 4.35us**，即**上限可省 2.3~3.4us（35~44%）**。
+    这证明现有时间全花在"批数 × 每批 DMA 下发"上，而非搬数据量。
+  - 实现：整块搬入 UB → 每输出行 `Muls<int32_t>(dst, src, 1, innerElems)` 重排（整数乘 1 位精确）→ 整块搬出。
+  - 实测现象：`ACL error 507035`（VECTOR_CORE_EXCEPTION），kernel 当场异常，bench 挂死 20 分钟。
+  - 根因：**向量指令的源地址必须 32B 对齐**；重排的源偏移 `inElemOff = i0*S0 + i1*S1 + i2*S2` 是任意元素偏移
+    （`s_2345` 里是 20/40/60…，20×4=80B，80%32≠0），因此 `Muls` 非法。
+    （另：`Muls` 不支持 `uint32_t`，只支持 half/float/int16/int32；已改用 `int32_t` 绕过静态断言。）
+  - **正确的下一步（H5）**：改用 **`Gather`** 做 UB 内重排——`Gather(dst, src, offsetTensor, srcBaseAddr, count)`
+    的元素偏移是数据而非地址，不受 32B 对齐约束，且对任意 4 字节位型都位精确。
+    需额外 1 块 `innerElems` 大小的 uint32 偏移张量（常量斜坡 0..n-1，建一次复用），
+    门控条件变为 `AlignUp32(totalBytes) + rows*ubPitchBytes + innerElems*4 <= singleTileBytes_`。
+
 ---
 
 ## 四、 R1（4B 硬件转置）的两条实测结论（可迁移）
@@ -189,3 +204,9 @@
       即 `h4Rows * ubPitchBytes >= 4096` 才启用。效果：`s_2345`（768B）退回 R1 逐批乒乓 → 6.60→6.61（退化消除）；
       `unaligned`（6720B）继续走暂存 → 7.79（−31%）；`m_16x32x8x8`（每核 16KB）→ 9.70（−5%）。
       官网 **+1.15**（超出 ±0.22 噪声），团队总分 +3.31。**这是 CTD 当天第二笔真实收益。**
+
+- [ ] **H5（FLOOR 实测后新增，天花板最高）`LAST_DIM_CONTIGUOUS` 改为「1 次搬入 + Gather 重排 + 1 次搬出」**
+      - 依据：FLOOR 4.30/4.35us vs 现值 6.61/7.79us，**可省 2.3~3.4us**。
+      - 关键：**不能用 `Muls`/`Adds` 做重排**（向量基址需 32B 对齐，见 DEAD-END-05），必须用 `Gather`。
+      - 若 Gather 也不可用，退路是「按 32B 对齐切块 + `DataCopy`」：把 inner 维补到 32B 倍数后
+        按块搬（代价是 padding 的额外搬运，但总量极小）。
